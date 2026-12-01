@@ -36,9 +36,9 @@ class Token:
 
 @dataclass(frozen=True)
 class Process:
-    PID: str
-    name: str
-    exec_path: str
+    PID: int
+    name: str | None
+    exec_path: str | None
     collection_errors: tuple[str, ...] = ()
     run_as_account: str | None = None
 
@@ -47,4 +47,5 @@ class ScanResult:
     token: Token | None = None
     services: tuple[ServiceRecord, ...] = ()
     findings: tuple[Finding, ...] = ()
+    processes: tuple[Process, ...] = ()
 
