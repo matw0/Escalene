@@ -112,7 +112,17 @@ def main(args: argparse.Namespace) -> None:
     if args.target == "processes":
         print(f"\nProcesses collected: {len(processes)}")
         if args.verbose:
-            for process in processes:
+            visible_processes = [
+                process
+                for process in processes
+                if process.name or process.run_as_account or process.exec_path
+            ]
+            print(f"Records shown: {len(visible_processes)}")
+            print(f"PID-only records hidden: {len(processes) - len(visible_processes)}")
+            if processes and not visible_processes:
+                print("No process metadata available to display")
+
+            for process in visible_processes:
                 PID = process.PID
                 name = process.name or "Unavailable"
                 path = process.exec_path or "Unavailable"
