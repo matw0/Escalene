@@ -9,6 +9,7 @@ from escalene import models
 
 
 PROCESS_ERROR = "Run as account lookup: 5 | Access is denied."
+HIDDEN_PROCESS_ERROR = "OpenProcess: 5: Access is denied."
 PROCESS_PATH = r"C:\Windows\example.exe"
 
 
@@ -45,6 +46,20 @@ def collectors(monkeypatch):
                     exec_path=r"C:\Windows\other.exe",
                     run_as_account=r"EXAMPLE\OtherUser",
                 ),
+                models.Process(PID=50, name="name-only.exe", exec_path=""),
+                models.Process(
+                    PID=400,
+                    name=None,
+                    exec_path=None,
+                    collection_errors=(HIDDEN_PROCESS_ERROR,),
+                ),
+                models.Process(
+                    PID=30, name="", exec_path=None, run_as_account=r"EXAMPLE\User"
+                ),
+                models.Process(
+                    PID=20, name=None, exec_path=r"C:\Windows\path-only.exe"
+                ),
+                models.Process(PID=500, name="", exec_path="", run_as_account=""),
             ),
         ),
     }
@@ -82,17 +97,21 @@ def test_all_collects_processes_and_reports_summary(
     output = capsys.readouterr().out
     assert "Account: ExampleUser" in output
     assert "Services collected: 1" in output
-    assert "Processes collected: 2" in output
-    assert "Collection errors:  3" in output
+    assert "Processes collected: 7" in output.splitlines()
+    assert "Records shown:" not in output
+    assert "PID-only records hidden:" not in output
+    assert "Collection errors:  4" in output
     assert "Target:   ExampleService" in output
     assert PROCESS_PATH not in output
     assert "other.exe" not in output
     if verbose:
         assert f"[PID: 123] {PROCESS_ERROR}" in output
+        assert f"[PID: 400] {HIDDEN_PROCESS_ERROR}" in output
         assert "Token error" in output
         assert "Service error" in output
     else:
         assert PROCESS_ERROR not in output
+        assert HIDDEN_PROCESS_ERROR not in output
 
 
 def test_processes_verbose_prints_table_before_errors(collectors, monkeypatch, capsys):
@@ -103,17 +122,63 @@ def test_processes_verbose_prints_table_before_errors(collectors, monkeypatch, c
     collectors["collect_services"].assert_not_called()
 
     output = capsys.readouterr().out
-    assert "Processes collected: 2" in output
-    rows = output.splitlines()
-    assert ["123", "example.exe", "Unavailable", PROCESS_PATH] in [
-        row.split() for row in rows
+    lines = output[output.index("Processes collected:"):].splitlines()
+    assert lines[:3] == [
+        "Processes collected: 7",
+        "Records shown: 5",
+        "PID-only records hidden: 2",
     ]
-    assert [
-        "456", "other.exe", r"EXAMPLE\OtherUser", r"C:\Windows\other.exe"
-    ] in [row.split() for row in rows]
-    assert output.index(r"C:\Windows\other.exe") < output.index(
-        f"[PID: 123] {PROCESS_ERROR}"
+    details_index = lines.index("Collection error details")
+    assert [row.split() for row in lines[3:details_index] if row.strip()] == [
+        ["123", "example.exe", "Unavailable", PROCESS_PATH],
+        ["456", "other.exe", r"EXAMPLE\OtherUser", r"C:\Windows\other.exe"],
+        ["50", "name-only.exe", "Unavailable", "Unavailable"],
+        ["30", "Unavailable", r"EXAMPLE\User", "Unavailable"],
+        ["20", "Unavailable", "Unavailable", r"C:\Windows\path-only.exe"],
+    ]
+    assert lines[details_index + 1:] == [
+        f"  [PID: 123] {PROCESS_ERROR}",
+        f"  [PID: 400] {HIDDEN_PROCESS_ERROR}",
+    ]
+
+
+@pytest.mark.parametrize("all_hidden", [False, True])
+def test_processes_verbose_omits_empty_table(
+    collectors, monkeypatch, capsys, all_hidden
+):
+    process_collector = collectors["collect_processes"]
+    process_collector.return_value = (
+        (
+            models.Process(
+                PID=400,
+                name=None,
+                exec_path=None,
+                collection_errors=(HIDDEN_PROCESS_ERROR,),
+            ),
+        )
+        if all_hidden
+        else ()
     )
+
+    run_cli(monkeypatch, "--target", "processes", "-V")
+
+    output = capsys.readouterr().out
+    lines = output[output.index("Processes collected:"):].splitlines()
+    count = int(all_hidden)
+    assert lines[:3] == [
+        f"Processes collected: {count}",
+        "Records shown: 0",
+        f"PID-only records hidden: {count}",
+    ]
+    remainder = [line for line in lines[3:] if line.strip()]
+    if all_hidden:
+        assert remainder == [
+            "No process metadata available to display",
+            "Collection error details",
+            f"  [PID: 400] {HIDDEN_PROCESS_ERROR}",
+        ]
+    else:
+        assert remainder == []
 
 
 @pytest.mark.parametrize("target", ["token", "services", "processes"])
@@ -124,6 +189,9 @@ def test_other_targets_keep_their_dispatch(collectors, monkeypatch, capsys, targ
     assert collectors["collect_services"].call_count == (target == "services")
     assert collectors["collect_processes"].call_count == (target == "processes")
     output = capsys.readouterr().out
-    assert ("Processes collected: 2" in output) == (target == "processes")
+    assert ("Processes collected: 7" in output.splitlines()) == (target == "processes")
+    assert "Records shown:" not in output
+    assert "PID-only records hidden:" not in output
     assert PROCESS_PATH not in output
     assert PROCESS_ERROR not in output
+    assert HIDDEN_PROCESS_ERROR not in output
