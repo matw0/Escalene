@@ -2,7 +2,7 @@ from escalene.collectors.windows_services import collect_services
 from escalene.collectors.windows_token import collect_token_context
 from escalene.analyzers.windows_services import analyze_services
 from escalene.collectors.windows_processes import collect_processes
-from escalene.models import ScanResult
+from escalene.models import Process, ScanResult
 import sys
 import threading
 from contextlib import contextmanager
@@ -75,12 +75,20 @@ def spinner(message: str):
         sys.stderr.flush()
 
 
+def print_process_errors(processes: tuple[Process, ...]) -> None:
+    for process in processes:
+        for error in process.collection_errors:
+            print(f"  [PID: {process.PID}] {error}")
+
+
 def main(args: argparse.Namespace) -> None:
     print(BANNER)
 
     run_services = args.target in ("all", "services")
+    run_processes = args.target in ("all", "processes")
     show_token = args.target in ("all", "token")
     services = ()
+    processes = ()
 
     if args.target == "services":
         message = "Collecting data for the service audit"
@@ -92,13 +100,14 @@ def main(args: argparse.Namespace) -> None:
         message = "Processing audit for token, service and process enumeration"
 
     with spinner(message):
-        if args.target == "processes":
-            processes = collect_processes()
-        else:
+        if args.target != "processes":
             token = collect_token_context()
 
-            if run_services:
-                services = collect_services()
+        if run_services:
+            services = collect_services()
+
+        if run_processes:
+            processes = collect_processes()
 
     if args.target == "processes":
         print(f"\nProcesses collected: {len(processes)}")
@@ -109,8 +118,10 @@ def main(args: argparse.Namespace) -> None:
                 path = process.exec_path or "Unavailable"
                 run_as_account = process.run_as_account or "Unavailable"
                 print(f"{PID:>7}  {name:<28}  {run_as_account:<32}  {path}")
-        else:
-            return None
+            if any(process.collection_errors for process in processes):
+                print("\nCollection error details")
+                print_process_errors(processes)
+        return None
 
     if show_token:
         print(f"\nAccount: {token.account_name}")
@@ -127,14 +138,21 @@ def main(args: argparse.Namespace) -> None:
         return None
 
     findings = analyze_services(services, token) 
-    scan = ScanResult(token=token, services=services, findings=findings)
+    scan = ScanResult(
+        token=token, services=services, findings=findings, processes=processes
+    )
 
     token_error_count = len(token.collection_errors)
     service_error_count = sum(len(service.collection_errors) for service in scan.services)
-    collection_error_count = token_error_count + service_error_count
+    process_error_count = sum(
+        len(process.collection_errors) for process in scan.processes
+    )
+    collection_error_count = token_error_count + service_error_count + process_error_count
 
     print("\nScan summary")
     print(f"Services collected: {len(scan.services)}")
+    if run_processes:
+        print(f"Processes collected: {len(scan.processes)}")
     print(f"Findings:           {len(scan.findings)}")
     print(f"Collection errors:  {collection_error_count}")
 
@@ -147,6 +165,8 @@ def main(args: argparse.Namespace) -> None:
         for service in scan.services:
             for error in service.collection_errors:
                 print(f"[!]--------[Service: {service.name}] {error}")
+
+        print_process_errors(scan.processes)
 
     if not scan.findings:
         print("\nNo findings from the checks completed.")
