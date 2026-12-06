@@ -139,7 +139,12 @@ def main(args: argparse.Namespace) -> None:
         print(f"Integrity: {token.integrity_level}")
         print(f"Collection errors: {len(token.collection_errors)}\n")
 
-        if args.verbose and not run_services:
+        if args.verbose and args.target == "token":
+            admin_status = "Unavailable"
+            if token.is_local_admin is not None:
+                admin_status = "Yes" if token.is_local_admin else "No"
+            print(f"User SID: {token.user_SID or 'Unavailable'}")
+            print(f"Administrators group enabled in effective token: {admin_status}")
             for error in token.collection_errors:
                 print(f"  [Token] {error}")
 

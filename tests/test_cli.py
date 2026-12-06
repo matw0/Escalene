@@ -195,3 +195,70 @@ def test_other_targets_keep_their_dispatch(collectors, monkeypatch, capsys, targ
     assert PROCESS_PATH not in output
     assert PROCESS_ERROR not in output
     assert HIDDEN_PROCESS_ERROR not in output
+
+
+@pytest.mark.parametrize(
+    "sid, admin, errors, expected_sid, expected_admin",
+    [
+        ("S-1-5-21-1-2-3-1001", True, (), "S-1-5-21-1-2-3-1001", "Yes"),
+        ("S-1-5-21-1-2-3-1001", False, (), "S-1-5-21-1-2-3-1001", "No"),
+        (
+            None,
+            None,
+            ("TokenUser lookup failed", "Group check failed"),
+            "Unavailable",
+            "Unavailable",
+        ),
+    ],
+)
+def test_verbose_token_prints_collected_details(
+    collectors, monkeypatch, capsys, sid, admin, errors, expected_sid, expected_admin
+):
+    collector = collectors["collect_token_context"]
+    collector.return_value = models.Token(
+        account_name="ExampleUser",
+        user_SID=sid,
+        is_local_admin=admin,
+        collection_errors=errors,
+    )
+
+    run_cli(monkeypatch, "--target", "token", "-V")
+
+    lines = capsys.readouterr().out.splitlines()
+    assert f"User SID: {expected_sid}" in lines
+    assert f"Administrators group enabled in effective token: {expected_admin}" in lines
+    assert f"Collection errors: {len(errors)}" in lines
+    assert [line for line in lines if line.startswith("  [Token] ")] == [
+        f"  [Token] {error}" for error in errors
+    ]
+    collector.assert_called_once_with()
+    collectors["collect_services"].assert_not_called()
+    collectors["collect_processes"].assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--target", "token"),
+        ("--target", "all", "-V"),
+        ("--target", "services", "-V"),
+        ("--target", "processes", "-V"),
+    ],
+)
+def test_token_details_do_not_change_other_output(collectors, monkeypatch, capsys, args):
+    collectors["collect_token_context"].return_value = models.Token(
+        account_name="ExampleUser",
+        user_SID="S-1-5-21-1-2-3-1001",
+        is_local_admin=True,
+        collection_errors=("Token error",),
+    )
+
+    run_cli(monkeypatch, *args)
+
+    output = capsys.readouterr().out
+    assert "User SID:" not in output
+    assert "S-1-5-21-1-2-3-1001" not in output
+    assert "Administrators group enabled in effective token:" not in output
+    if args == ("--target", "token"):
+        assert "Collection errors: 1" in output
+        assert "[Token] Token error" not in output
