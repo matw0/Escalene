@@ -1,15 +1,23 @@
-from escalene.models import Process
+from escalene.models import Process, ProcessEnumerationFailure
 from win32 import win32process, win32api, win32security
 import win32con
 import pywintypes
 import os
 from escalene.collectors.windows_token import Get_Token_Information_TU, Look_Up_Account_SID
 
-def collect_processes() -> tuple[Process, ...]:
+def collect_processes(
+    *, recover_enumeration_failure: bool = False
+) -> tuple[Process, ...] | ProcessEnumerationFailure:
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     processes = []
 
-    PIDs = win32process.EnumProcesses()
+    try:
+        PIDs = win32process.EnumProcesses()
+    except pywintypes.error as error:
+        if not recover_enumeration_failure:
+            raise
+        return ProcessEnumerationFailure(code=error.winerror, message=error.strerror)
+
     for PID in PIDs:
         executable_path = None
         process_name = None

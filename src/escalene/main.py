@@ -2,7 +2,7 @@ from escalene.collectors.windows_services import collect_services
 from escalene.collectors.windows_token import collect_token_context
 from escalene.analyzers.windows_services import analyze_services
 from escalene.collectors.windows_processes import collect_processes
-from escalene.models import Process, ScanResult
+from escalene.models import Process, ProcessEnumerationFailure, ScanResult
 import sys
 import threading
 from contextlib import contextmanager
@@ -89,6 +89,7 @@ def main(args: argparse.Namespace) -> None:
     show_token = args.target in ("all", "token")
     services = ()
     processes = ()
+    enumeration_failure = None
 
     if args.target == "services":
         message = "Collecting data for the service audit"
@@ -107,7 +108,13 @@ def main(args: argparse.Namespace) -> None:
             services = collect_services()
 
         if run_processes:
-            processes = collect_processes()
+            inventory = collect_processes(
+                recover_enumeration_failure=args.target == "all",
+            )
+            if isinstance(inventory, ProcessEnumerationFailure):
+                enumeration_failure = inventory
+            else:
+                processes = inventory
 
     if args.target == "processes":
         print(f"\nProcesses collected: {len(processes)}")
@@ -157,16 +164,22 @@ def main(args: argparse.Namespace) -> None:
     process_error_count = sum(
         len(process.collection_errors) for process in scan.processes
     )
-    collection_error_count = token_error_count + service_error_count + process_error_count
+    record_error_count = token_error_count + service_error_count + process_error_count
+    collection_error_count = record_error_count + int(enumeration_failure is not None)
 
     print("\nScan summary")
     print(f"Services collected: {len(scan.services)}")
-    if run_processes:
+    if enumeration_failure is not None:
+        print("Process inventory: unavailable")
+        print(
+            f"  EnumProcesses: {enumeration_failure.code}: {enumeration_failure.message}"
+        )
+    elif run_processes:
         print(f"Processes collected: {len(scan.processes)}")
     print(f"Findings:           {len(scan.findings)}")
     print(f"Collection errors:  {collection_error_count}")
 
-    if args.verbose and collection_error_count:
+    if args.verbose and record_error_count:
         print("\nCollection error details")
 
         for error in token.collection_errors:

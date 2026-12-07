@@ -42,6 +42,13 @@ class Process:
     collection_errors: tuple[str, ...] = ()
     run_as_account: str | None = None
 
+
+@dataclass(frozen=True)
+class ProcessEnumerationFailure:
+    code: int
+    message: str
+
+
 @dataclass(frozen=True)
 class ScanResult:
     token: Token | None = None

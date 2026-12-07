@@ -10,6 +10,7 @@ from escalene import models
 
 PROCESS_ERROR = "Run as account lookup: 5 | Access is denied."
 HIDDEN_PROCESS_ERROR = "OpenProcess: 5: Access is denied."
+ENUMERATION_ERROR = "EnumProcesses: 5: Access is denied."
 PROCESS_PATH = r"C:\Windows\example.exe"
 
 
@@ -78,6 +79,137 @@ def run_cli(monkeypatch, *args):
     runpy.run_module("escalene.main", run_name="__main__")
 
 
+class FakeWindowsError(Exception):
+    def __init__(self, code, message):
+        super().__init__(code, message)
+        self.winerror = code
+        self.strerror = message
+
+
+@pytest.fixture
+def process_api(collectors, monkeypatch):
+    win32 = ModuleType("win32")
+    win32.win32process = ModuleType("win32process")
+    win32.win32process.EnumProcesses = Mock(return_value=())
+    win32.win32api = ModuleType("win32api")
+    win32.win32api.OpenProcess = Mock()
+    win32.win32security = ModuleType("win32security")
+    pywintypes = ModuleType("pywintypes")
+    pywintypes.error = FakeWindowsError
+    monkeypatch.setitem(sys.modules, "win32", win32)
+    monkeypatch.setitem(sys.modules, "win32con", ModuleType("win32con"))
+    monkeypatch.setitem(sys.modules, "pywintypes", pywintypes)
+
+    token_module = sys.modules["escalene.collectors.windows_token"]
+    monkeypatch.setattr(token_module, "Get_Token_Information_TU", Mock(), raising=False)
+    monkeypatch.setattr(token_module, "Look_Up_Account_SID", Mock(), raising=False)
+
+    module_name = "escalene.collectors.windows_processes"
+    with monkeypatch.context() as context:
+        context.delitem(sys.modules, module_name)
+        real_collector = runpy.run_module(module_name)["collect_processes"]
+    collectors["collect_processes"].side_effect = real_collector
+    return win32
+
+
+@pytest.mark.parametrize("verbose", [False, True])
+def test_all_reports_service_findings_after_process_enumeration_failure(
+    collectors, process_api, monkeypatch, capsys, verbose
+):
+    process_api.win32process.EnumProcesses.side_effect = FakeWindowsError(
+        5, "Access is denied."
+    )
+
+    run_cli(monkeypatch, "--target", "all", *(("-V",) if verbose else ()))
+
+    for collector in collectors.values():
+        collector.assert_called_once()
+    process_api.win32process.EnumProcesses.assert_called_once_with()
+    process_api.win32api.OpenProcess.assert_not_called()
+    lines = capsys.readouterr().out.splitlines()
+    assert "Account: ExampleUser" in lines
+    assert "Services collected: 1" in lines
+    assert "Findings:           1" in lines
+    assert "Title:    Service Configuration allows modification" in lines
+    assert "Target:   ExampleService" in lines
+    assert "Process inventory: unavailable" in lines
+    assert not any(line.startswith("Processes collected:") for line in lines)
+    assert sum("EnumProcesses" in line for line in lines) == 1
+    assert ENUMERATION_ERROR in [line.strip() for line in lines]
+    assert "Collection errors:  3" in lines
+    assert any("[Token] Token error" in line for line in lines) == verbose
+    assert any(
+        "[Service: ExampleService] Service error" in line for line in lines
+    ) == verbose
+
+
+def test_all_reports_successful_empty_process_inventory(
+    process_api, monkeypatch, capsys
+):
+    run_cli(monkeypatch, "--target", "all", "-V")
+
+    output = capsys.readouterr().out
+    assert "Processes collected: 0" in output.splitlines()
+    assert "Collection errors:  2" in output.splitlines()
+    assert "Process inventory: unavailable" not in output
+    assert "EnumProcesses" not in output
+    process_api.win32process.EnumProcesses.assert_called_once_with()
+    process_api.win32api.OpenProcess.assert_not_called()
+
+
+def test_all_counts_inaccessible_pid_in_available_inventory(
+    process_api, monkeypatch, capsys
+):
+    process_api.win32process.EnumProcesses.return_value = (400,)
+    process_api.win32api.OpenProcess.side_effect = FakeWindowsError(
+        5, "Access is denied."
+    )
+
+    run_cli(monkeypatch, "--target", "all", "-V")
+
+    output = capsys.readouterr().out
+    assert "Processes collected: 1" in output.splitlines()
+    assert "Collection errors:  3" in output.splitlines()
+    assert "Process inventory: unavailable" not in output
+    assert "EnumProcesses" not in output
+    assert output.count(f"[PID: 400] {HIDDEN_PROCESS_ERROR}") == 1
+
+
+def test_processes_still_propagates_enumeration_error(process_api, monkeypatch):
+    failure = FakeWindowsError(5, "Access is denied.")
+    process_api.win32process.EnumProcesses.side_effect = failure
+
+    with pytest.raises(FakeWindowsError) as caught:
+        run_cli(monkeypatch, "--target", "processes", "-V")
+
+    assert caught.value is failure
+
+
+def test_all_propagates_unexpected_enumeration_error(process_api, monkeypatch):
+    process_api.win32process.EnumProcesses.side_effect = RuntimeError("unexpected")
+
+    with pytest.raises(RuntimeError, match="unexpected"):
+        run_cli(monkeypatch, "--target", "all")
+
+
+def test_all_does_not_treat_later_windows_error_as_enumeration_failure(
+    process_api, monkeypatch
+):
+    process_api.win32process.EnumProcesses.return_value = (400,)
+    process_api.win32process.GetModuleFileNameEx = Mock(return_value=PROCESS_PATH)
+    sys.modules["win32con"].TOKEN_QUERY = 8
+    process_api.win32security.OpenProcessToken = Mock(
+        side_effect=FakeWindowsError(5, "Access is denied.")
+    )
+    failure = FakeWindowsError(6, "The handle is invalid.")
+    process_api.win32api.CloseHandle = Mock(side_effect=failure)
+
+    with pytest.raises(FakeWindowsError) as caught:
+        run_cli(monkeypatch, "--target", "all")
+
+    assert caught.value is failure
+
+
 @pytest.mark.parametrize("verbose", [False, True])
 def test_all_collects_processes_and_reports_summary(
     collectors, monkeypatch, capsys, verbose
@@ -88,7 +220,7 @@ def test_all_collects_processes_and_reports_summary(
     run_cli(monkeypatch, "--target", "all", *(("-V",) if verbose else ()))
 
     for collector in collectors.values():
-        collector.assert_called_once_with()
+        collector.assert_called_once()
     scan_result.assert_called_once()
     assert scan_result.call_args.kwargs["processes"] == (
         collectors["collect_processes"].return_value
@@ -117,7 +249,9 @@ def test_all_collects_processes_and_reports_summary(
 def test_processes_verbose_prints_table_before_errors(collectors, monkeypatch, capsys):
     run_cli(monkeypatch, "--target", "processes", "-V")
 
-    collectors["collect_processes"].assert_called_once_with()
+    collectors["collect_processes"].assert_called_once_with(
+        recover_enumeration_failure=False
+    )
     collectors["collect_token_context"].assert_not_called()
     collectors["collect_services"].assert_not_called()
 
