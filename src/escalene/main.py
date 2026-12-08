@@ -87,6 +87,7 @@ def main(args: argparse.Namespace) -> None:
     run_services = args.target in ("all", "services")
     run_processes = args.target in ("all", "processes")
     show_token = args.target in ("all", "token")
+    verbose_token = args.target == "token" and args.verbose
     services = ()
     processes = ()
 
@@ -100,7 +101,9 @@ def main(args: argparse.Namespace) -> None:
         message = "Processing audit for token, service and process enumeration"
 
     with spinner(message):
-        if args.target != "processes":
+        if verbose_token:
+            token = collect_token_context(include_privileges=True)
+        elif args.target != "processes":
             token = collect_token_context()
 
         if run_services:
@@ -139,12 +142,27 @@ def main(args: argparse.Namespace) -> None:
         print(f"Integrity: {token.integrity_level}")
         print(f"Collection errors: {len(token.collection_errors)}\n")
 
-        if args.verbose and args.target == "token":
+        if verbose_token:
             admin_status = "Unavailable"
             if token.is_local_admin is not None:
                 admin_status = "Yes" if token.is_local_admin else "No"
             print(f"User SID: {token.user_SID or 'Unavailable'}")
             print(f"Administrators group enabled in effective token: {admin_status}")
+            print("Privileges:")
+            if token.privileges is None:
+                print("  Privilege inventory unavailable")
+            elif not token.privileges:
+                print("  No privileges present")
+            else:
+                rows = sorted(
+                    (
+                        privilege.name or f"LUID {privilege.luid}",
+                        "Enabled" if privilege.is_enabled else "Disabled",
+                    )
+                    for privilege in token.privileges
+                )
+                for name, state in rows:
+                    print(f"  {name}: {state}")
             for error in token.collection_errors:
                 print(f"  [Token] {error}")
 
