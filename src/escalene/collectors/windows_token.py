@@ -1,7 +1,7 @@
 from win32 import win32api, win32security
 import win32con
 import pywintypes
-from escalene.models import Token
+from escalene.models import Token, TokenPrivilege
 
 def Open_Process_Token(func):
     def wrapper():
@@ -44,7 +44,37 @@ def Convert_SID_String_SID(user_SID):
     return win32security.ConvertSidToStringSid(user_SID)
 
 
-def collect_token_context():
+def collect_token_privileges(
+    token_handle, collection_errors: list[str]
+) -> tuple[TokenPrivilege, ...] | None:
+    try:
+        entries = win32security.GetTokenInformation(token_handle, win32security.TokenPrivileges)
+    except pywintypes.error as error:
+        collection_errors.append(f"TokenPrivileges: {error.winerror}: {error.strerror}")
+        return None
+
+    privileges = []
+    for luid, attributes in entries:
+        try:
+            name = win32security.LookupPrivilegeName(None, luid)
+        except pywintypes.error as error:
+            collection_errors.append(
+                f"LookupPrivilegeName (LUID {luid}): {error.winerror}: {error.strerror}"
+            )
+            name = None
+
+        privileges.append(
+            TokenPrivilege(
+                luid=luid,
+                attributes=attributes,
+                name=name,
+                is_enabled=bool(attributes & win32con.SE_PRIVILEGE_ENABLED),
+            )
+        )
+    return tuple(privileges)
+
+
+def collect_token_context(*, include_privileges: bool = False) -> Token:
     SID_string = None
     account_name = "Unknown"
     user_SID_UP = None
@@ -53,6 +83,7 @@ def collect_token_context():
     is_local_admin = None
     token_h = None
     collection_errors = []
+    privileges = None
     
     try:
         try:
@@ -93,6 +124,9 @@ def collect_token_context():
                 is_local_admin = Check_Local_Admin()
             except pywintypes.error as error:
                 collection_errors.append(f"CheckTokenMembership\\{error.winerror}: {error.strerror}",)
+
+            if include_privileges:
+                privileges = collect_token_privileges(token_h, collection_errors)
         
     finally:
             if token_h is not None:
@@ -101,4 +135,12 @@ def collect_token_context():
                 except pywintypes.error as error:
                     collection_errors.append(f"CloseHandleError:\\{error.winerror}: {error.strerror}",)
 
-    return Token(account_name=account_name, user_SID=SID_string, is_elevated=is_elevated, integrity_level=integrity_level, is_local_admin=is_local_admin, collection_errors=collection_errors)
+    return Token(
+        account_name=account_name,
+        user_SID=SID_string,
+        is_elevated=is_elevated,
+        integrity_level=integrity_level,
+        is_local_admin=is_local_admin,
+        collection_errors=collection_errors,
+        privileges=privileges,
+    )

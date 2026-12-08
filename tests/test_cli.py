@@ -231,7 +231,7 @@ def test_verbose_token_prints_collected_details(
     assert [line for line in lines if line.startswith("  [Token] ")] == [
         f"  [Token] {error}" for error in errors
     ]
-    collector.assert_called_once_with()
+    collector.assert_called_once_with(include_privileges=True)
     collectors["collect_services"].assert_not_called()
     collectors["collect_processes"].assert_not_called()
 
@@ -240,6 +240,7 @@ def test_verbose_token_prints_collected_details(
     "args",
     [
         ("--target", "token"),
+        ("--target", "all"),
         ("--target", "all", "-V"),
         ("--target", "services", "-V"),
         ("--target", "processes", "-V"),
@@ -259,6 +260,153 @@ def test_token_details_do_not_change_other_output(collectors, monkeypatch, capsy
     assert "User SID:" not in output
     assert "S-1-5-21-1-2-3-1001" not in output
     assert "Administrators group enabled in effective token:" not in output
+    assert "Privileges:" not in output
+    collector = collectors["collect_token_context"]
+    if args[1] == "processes":
+        collector.assert_not_called()
+    else:
+        collector.assert_called_once_with()
     if args == ("--target", "token"):
         assert "Collection errors: 1" in output
         assert "[Token] Token error" not in output
+
+
+class FakeWindowsError(Exception):
+    def __init__(self, code, message):
+        super().__init__(code, message)
+        self.winerror = code
+        self.strerror = message
+
+
+@pytest.fixture
+def token_api(collectors, monkeypatch):
+    win32 = ModuleType("win32")
+    win32.win32api = Mock()
+    win32.win32security = Mock()
+    security = win32.win32security
+    constants = ModuleType("win32con")
+    constants.TOKEN_QUERY = 8
+    constants.SE_PRIVILEGE_ENABLED_BY_DEFAULT = 1
+    constants.SE_PRIVILEGE_ENABLED = 2
+    errors = ModuleType("pywintypes")
+    errors.error = FakeWindowsError
+
+    process = object()
+    token = object()
+    sid = object()
+    integrity_sid = Mock()
+    integrity_sid.GetSubAuthorityCount.return_value = 1
+    integrity_sid.GetSubAuthority.return_value = 0x2000
+    win32.win32api.GetCurrentProcess.return_value = process
+    security.OpenProcessToken.return_value = token
+    security.ConvertSidToStringSid.return_value = "S-1-5-21-1-2-3-1001"
+    security.LookupAccountSid.return_value = ("ExampleUser", "EXAMPLE", 1)
+    security.CheckTokenMembership.return_value = True
+    token_info = {
+        security.TokenUser: (sid, 0),
+        security.TokenElevation: 1,
+        security.TokenIntegrityLevel: (integrity_sid, 0),
+        security.TokenPrivileges: (),
+    }
+
+    def get_token_information(handle, info_class):
+        assert handle is token
+        win32.win32api.CloseHandle.assert_not_called()
+        value = token_info[info_class]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    security.GetTokenInformation.side_effect = get_token_information
+    for name, module in (("win32", win32), ("win32con", constants), ("pywintypes", errors)):
+        monkeypatch.setitem(sys.modules, name, module)
+    module_name = "escalene.collectors.windows_token"
+    with monkeypatch.context() as context:
+        context.delitem(sys.modules, module_name)
+        real_collector = runpy.run_module(module_name)["collect_token_context"]
+    collectors["collect_token_context"].side_effect = real_collector
+
+    yield security, constants, token_info
+
+    security.OpenProcessToken.assert_called_once_with(process, constants.TOKEN_QUERY)
+    win32.win32api.CloseHandle.assert_called_once_with(token)
+
+
+def test_verbose_token_reports_current_privilege_states(
+    collectors, token_api, monkeypatch, capsys
+):
+    security, flags, token_info = token_api
+    token_info[security.TokenPrivileges] = (
+        (10, flags.SE_PRIVILEGE_ENABLED),
+        (40, flags.SE_PRIVILEGE_ENABLED),
+        (20, flags.SE_PRIVILEGE_ENABLED_BY_DEFAULT),
+        (30, flags.SE_PRIVILEGE_ENABLED | flags.SE_PRIVILEGE_ENABLED_BY_DEFAULT),
+    )
+    security.LookupPrivilegeName.side_effect = (
+        "SeShutdownPrivilege",
+        FakeWindowsError(1313, "No such privilege"),
+        "SeBackupPrivilege",
+        "SeChangeNotifyPrivilege",
+    )
+    collector = collectors["collect_token_context"]
+    real_collector = collector.side_effect
+    results = []
+
+    def capture_token(**options):
+        result = real_collector(**options)
+        results.append(result)
+        return result
+
+    collector.side_effect = capture_token
+    run_cli(monkeypatch, "--target", "token", "-V")
+
+    output = capsys.readouterr().out
+    assert output.split("Privileges:\n", 1)[1].splitlines() == [
+        "  LUID 40: Enabled",
+        "  SeBackupPrivilege: Disabled",
+        "  SeChangeNotifyPrivilege: Enabled",
+        "  SeShutdownPrivilege: Enabled",
+        "  [Token] LookupPrivilegeName (LUID 40): 1313: No such privilege",
+    ]
+    assert "Collection errors: 1" in output.splitlines()
+    assert [(entry.luid, entry.attributes) for entry in results[0].privileges] == [
+        (10, 2), (40, 2), (20, 1), (30, 3)
+    ]
+    assert [call.args for call in security.LookupPrivilegeName.call_args_list] == [
+        (None, 10), (None, 40), (None, 20), (None, 30)
+    ]
+
+
+@pytest.mark.parametrize("query_fails", [False, True])
+def test_verbose_token_distinguishes_empty_and_unavailable_privileges(
+    token_api, monkeypatch, capsys, query_fails
+):
+    security, _, token_info = token_api
+    if query_fails:
+        token_info[security.TokenPrivileges] = FakeWindowsError(5, "Access is denied")
+    run_cli(monkeypatch, "--target", "token", "-V")
+
+    lines = capsys.readouterr().out.splitlines()
+    assert "Account: EXAMPLE\\ExampleUser" in lines
+    assert "User SID: S-1-5-21-1-2-3-1001" in lines
+    assert "Elevated: True" in lines
+    assert "Integrity: Medium" in lines
+    assert "Administrators group enabled in effective token: Yes" in lines
+    assert f"Collection errors: {int(query_fails)}" in lines
+    if query_fails:
+        assert "  Privilege inventory unavailable" in lines
+        assert lines.count("  [Token] TokenPrivileges: 5: Access is denied") == 1
+    else:
+        assert "  No privileges present" in lines
+        assert not any(line.startswith("  [Token] ") for line in lines)
+    security.LookupPrivilegeName.assert_not_called()
+
+
+def test_token_collector_skips_privilege_query_by_default(collectors, token_api):
+    security, _, _ = token_api
+    result = collectors["collect_token_context"]()
+    assert result.privileges is None
+    assert security.TokenPrivileges not in [
+        call.args[1] for call in security.GetTokenInformation.call_args_list
+    ]
+    security.LookupPrivilegeName.assert_not_called()

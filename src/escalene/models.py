@@ -26,6 +26,14 @@ class Finding:
     limitations: tuple[str, ...] = ()
 
 @dataclass(frozen=True)
+class TokenPrivilege:
+    luid: int
+    attributes: int
+    name: str | None
+    is_enabled: bool
+
+
+@dataclass(frozen=True)
 class Token:
     account_name: str
     user_SID: str | None = None
@@ -33,6 +41,7 @@ class Token:
     integrity_level: str | None = None
     is_local_admin: bool | None = None
     collection_errors: tuple[str, ...] = ()
+    privileges: tuple[TokenPrivilege, ...] | None = None
 
 @dataclass(frozen=True)
 class Process:
