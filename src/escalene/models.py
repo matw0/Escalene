@@ -62,4 +62,5 @@ class ScanResult:
     findings: tuple[Finding, ...] = ()
     processes: tuple[Process, ...] = ()
     process_enumeration_error: str | None = None
+    service_enumeration_error: str | None = None
 

@@ -91,6 +91,7 @@ def main(args: argparse.Namespace) -> None:
     services = ()
     processes = ()
     process_enumeration_error = None
+    service_enumeration_error = None
 
     if args.target == "services":
         message = "Collecting data for the service audit"
@@ -108,7 +109,10 @@ def main(args: argparse.Namespace) -> None:
             token = collect_token_context()
 
         if run_services:
-            services = collect_services()
+            try:
+                services = collect_services()
+            except EnumerationError as error:
+                service_enumeration_error = str(error)
 
         if run_processes:
             try:
@@ -177,10 +181,11 @@ def main(args: argparse.Namespace) -> None:
     if not run_services:
         return None
 
-    findings = analyze_services(services, token) 
+    findings = analyze_services(services, token) if service_enumeration_error is None else ()
     scan = ScanResult(
         token=token, services=services, findings=findings, processes=processes,
         process_enumeration_error=process_enumeration_error,
+        service_enumeration_error=service_enumeration_error,
     )
 
     token_error_count = len(token.collection_errors)
@@ -189,13 +194,19 @@ def main(args: argparse.Namespace) -> None:
         len(process.collection_errors) for process in scan.processes
     )
     record_error_count = token_error_count + service_error_count + process_error_count
-    collection_error_count = record_error_count + int(scan.process_enumeration_error is not None)
+    enumeration_errors = (scan.process_enumeration_error, scan.service_enumeration_error)
+    collection_error_count = record_error_count + sum(error is not None for error in enumeration_errors)
 
     print("\nScan summary")
-    print(f"Services collected: {len(scan.services)}")
+    if scan.service_enumeration_error is None:
+        print(f"Services collected: {len(scan.services)}")
+        findings_summary = str(len(scan.findings))
+    else:
+        print(f"Service inventory unavailable: {scan.service_enumeration_error}")
+        findings_summary = "Service checks skipped"
     if run_processes:
         print(process_summary)
-    print(f"Findings:           {len(scan.findings)}")
+    print(f"Findings:           {findings_summary}")
     print(f"Collection errors:  {collection_error_count}")
 
     if args.verbose and record_error_count:
@@ -210,7 +221,7 @@ def main(args: argparse.Namespace) -> None:
 
         print_process_errors(scan.processes)
 
-    if not scan.findings:
+    if scan.service_enumeration_error is None and not scan.findings:
         print("\nNo findings from the checks completed.")
 
     for finding in scan.findings:

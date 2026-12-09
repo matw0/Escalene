@@ -1,5 +1,5 @@
 from win32 import win32service
-from escalene.models import ServiceRecord
+from escalene.models import EnumerationError, ServiceRecord
 import pywintypes
 import winerror
 
@@ -50,12 +50,19 @@ def can_change_service_config(service_manager, service_name: str) -> tuple[bool 
 
 def collect_services() -> tuple[ServiceRecord, ...]:
     manager_access = (win32service.SC_MANAGER_CONNECT | win32service.SC_MANAGER_ENUMERATE_SERVICE)
-    service_manager = win32service.OpenSCManager(None, None, manager_access,)
-    
+    try:
+        service_manager = win32service.OpenSCManager(None, None, manager_access)
+    except pywintypes.error as error:
+        raise EnumerationError(f"OpenSCManager: {error.winerror}: {error.strerror}") from error
 
     try:
-        services = win32service.EnumServicesStatus(service_manager, win32service.SERVICE_WIN32, win32service.SERVICE_STATE_ALL)
-    
+        try:
+            services = win32service.EnumServicesStatus(
+                service_manager, win32service.SERVICE_WIN32, win32service.SERVICE_STATE_ALL
+            )
+        except pywintypes.error as error:
+            raise EnumerationError(f"EnumServicesStatus: {error.winerror}: {error.strerror}") from error
+
         records = []
 
         for service_name, display_name, status in services:
