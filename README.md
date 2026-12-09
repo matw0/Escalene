@@ -1,3 +1,21 @@
+## Run on Windows
+
+From the repository root in PowerShell, create a virtual environment with
+Python 3.12 or later, activate it, and install Escalene in editable mode.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -e .
+```
+
+Either command runs the combined scan. The `-V` flag shows detailed collection errors.
+
+```powershell
+escalene --target all -V
+python -m escalene.main --target all -V
+```
+
 ## Current status
 
 Escalene currently performs read-only local Windows service enumeration. It

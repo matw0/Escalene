@@ -1,5 +1,6 @@
 import runpy
 import sys
+from argparse import Namespace
 from types import ModuleType
 from unittest.mock import Mock
 
@@ -76,6 +77,30 @@ def collectors(monkeypatch):
 def run_cli(monkeypatch, *args):
     monkeypatch.setattr(sys, "argv", ["escalene", *args])
     runpy.run_module("escalene.main", run_name="__main__")
+
+
+def test_console_entry_point_dispatches_verbose_all(collectors, monkeypatch):
+    module = runpy.run_module("escalene.main")
+    main = Mock()
+    monkeypatch.setitem(module, "main", main)
+    monkeypatch.setattr(sys, "argv", ["escalene", "--target", "all", "-V"])
+
+    module["cli"]()
+
+    main.assert_called_once_with(Namespace(target="all", verbose=True))
+
+
+def test_console_entry_point_without_arguments_shows_help(collectors, monkeypatch, capsys):
+    module = runpy.run_module("escalene.main")
+    monkeypatch.setattr(sys, "argv", ["escalene"])
+
+    with pytest.raises(SystemExit) as exit_info:
+        module["cli"]()
+
+    assert exit_info.value.code == 0
+    assert "--target" in capsys.readouterr().out
+    for collector in collectors.values():
+        collector.assert_not_called()
 
 
 @pytest.mark.parametrize("verbose", [False, True])

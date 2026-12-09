@@ -220,7 +220,7 @@ def main(args: argparse.Namespace) -> None:
                 print(f"  - {limitation}")   
 
 
-if __name__ == "__main__":
+def cli() -> None:
     parser = argparse.ArgumentParser(
         description="""Escalene is a read-only Windows security auditing tool. It inventories local services, reports the current user’s access context, and highlights permission findings for review.""", add_help=False,)
     parser.add_argument(
@@ -229,11 +229,11 @@ if __name__ == "__main__":
         help="Show help dropdown menus",
     )
     parser.add_argument(
-    "-V",
-    "--verbose",
-    action="store_true",
-    help="Show detailed collection errors",
-)
+        "-V",
+        "--verbose",
+        action="store_true",
+        help="Show detailed collection errors",
+    )
     parser.add_argument(
         "-T",
         "--target",
@@ -255,4 +255,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     main(args)
 
-    
+
+if __name__ == "__main__":
+    cli()
