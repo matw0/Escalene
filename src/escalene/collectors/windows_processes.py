@@ -1,4 +1,4 @@
-from escalene.models import Process
+from escalene.models import EnumerationError, Process
 from win32 import win32process, win32api, win32security
 import win32con
 import pywintypes
@@ -9,7 +9,10 @@ def collect_processes() -> tuple[Process, ...]:
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     processes = []
 
-    PIDs = win32process.EnumProcesses()
+    try:
+        PIDs = win32process.EnumProcesses()
+    except pywintypes.error as error:
+        raise EnumerationError(f"EnumProcesses: {error.winerror}: {error.strerror}") from error
     for PID in PIDs:
         executable_path = None
         process_name = None

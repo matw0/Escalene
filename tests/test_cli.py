@@ -304,6 +304,50 @@ class FakeWindowsError(Exception):
 
 
 @pytest.fixture
+def enum_processes(collectors, monkeypatch):
+    win32 = ModuleType("win32")
+    win32.win32process = Mock()
+    win32.win32api = Mock()
+    win32.win32security = Mock()
+    errors = ModuleType("pywintypes")
+    errors.error = FakeWindowsError
+    monkeypatch.setitem(sys.modules, "win32", win32)
+    monkeypatch.setitem(sys.modules, "win32con", ModuleType("win32con"))
+    monkeypatch.setitem(sys.modules, "pywintypes", errors)
+    token = sys.modules["escalene.collectors.windows_token"]
+    monkeypatch.setattr(token, "Get_Token_Information_TU", Mock(), raising=False)
+    monkeypatch.setattr(token, "Look_Up_Account_SID", Mock(), raising=False)
+    module_name = "escalene.collectors.windows_processes"
+    with monkeypatch.context() as context:
+        context.delitem(sys.modules, module_name)
+        real_collector = runpy.run_module(module_name)["collect_processes"]
+    collectors["collect_processes"].side_effect = real_collector
+    return win32.win32process.EnumProcesses
+
+
+@pytest.mark.parametrize("target", ["all", "processes"])
+@pytest.mark.parametrize("fails", [True, False])
+def test_process_enumeration_failure_and_empty_inventory(
+    enum_processes, monkeypatch, capsys, target, fails
+):
+    enum_processes.return_value = ()
+    if fails:
+        enum_processes.side_effect = FakeWindowsError(5, "Access is denied")
+    run_cli(monkeypatch, "--target", target)
+
+    enum_processes.assert_called_once_with()
+    lines = capsys.readouterr().out.splitlines()
+    diagnostic = "Process inventory unavailable: EnumProcesses: 5: Access is denied"
+    assert lines.count(diagnostic) == int(fails)
+    assert ("Processes collected: 0" in lines) == (not fails)
+    if target == "all":
+        assert "Account: ExampleUser" in lines
+        assert "Services collected: 1" in lines
+        assert "Target:   ExampleService" in lines
+        assert f"Collection errors:  {2 + int(fails)}" in lines
+
+
+@pytest.fixture
 def token_api(collectors, monkeypatch):
     win32 = ModuleType("win32")
     win32.win32api = Mock()
