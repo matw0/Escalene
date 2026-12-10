@@ -11,6 +11,9 @@ dependencies = [
     "pywin32; sys_platform == 'win32'",
 ]
 
+[project.scripts]
+escalene = "escalene.main:cli"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",

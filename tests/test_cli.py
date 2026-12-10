@@ -1,5 +1,6 @@
 import runpy
 import sys
+from argparse import Namespace
 from types import ModuleType
 from unittest.mock import Mock
 
@@ -76,6 +77,30 @@ def collectors(monkeypatch):
 def run_cli(monkeypatch, *args):
     monkeypatch.setattr(sys, "argv", ["escalene", *args])
     runpy.run_module("escalene.main", run_name="__main__")
+
+
+def test_console_entry_point_dispatches_verbose_all(collectors, monkeypatch):
+    module = runpy.run_module("escalene.main")
+    main = Mock()
+    monkeypatch.setitem(module, "main", main)
+    monkeypatch.setattr(sys, "argv", ["escalene", "--target", "all", "-V"])
+
+    module["cli"]()
+
+    main.assert_called_once_with(Namespace(target="all", verbose=True))
+
+
+def test_console_entry_point_without_arguments_shows_help(collectors, monkeypatch, capsys):
+    module = runpy.run_module("escalene.main")
+    monkeypatch.setattr(sys, "argv", ["escalene"])
+
+    with pytest.raises(SystemExit) as exit_info:
+        module["cli"]()
+
+    assert exit_info.value.code == 0
+    assert "--target" in capsys.readouterr().out
+    for collector in collectors.values():
+        collector.assert_not_called()
 
 
 @pytest.mark.parametrize("verbose", [False, True])
@@ -276,6 +301,110 @@ class FakeWindowsError(Exception):
         super().__init__(code, message)
         self.winerror = code
         self.strerror = message
+
+
+@pytest.fixture
+def service_api(collectors, monkeypatch):
+    win32 = ModuleType("win32")
+    service = Mock(SC_MANAGER_CONNECT=1, SC_MANAGER_ENUMERATE_SERVICE=4)
+    win32.win32service = service
+    errors = ModuleType("pywintypes")
+    errors.error = FakeWindowsError
+    monkeypatch.setitem(sys.modules, "win32", win32)
+    monkeypatch.setitem(sys.modules, "pywintypes", errors)
+    monkeypatch.setitem(sys.modules, "winerror", ModuleType("winerror"))
+    module_name = "escalene.collectors.windows_services"
+    with monkeypatch.context() as context:
+        context.delitem(sys.modules, module_name)
+        real_collector = runpy.run_module(module_name)["collect_services"]
+    collectors["collect_services"].side_effect = real_collector
+    return service
+
+
+@pytest.mark.parametrize("target", ["all", "services"])
+@pytest.mark.parametrize("failed_call", ["OpenSCManager", "EnumServicesStatus", None])
+@pytest.mark.parametrize("verbose", [False, True])
+def test_service_enumeration_handles_failure_and_empty_inventory(
+    service_api, monkeypatch, capsys, target, failed_call, verbose
+):
+    service_api.EnumServicesStatus.return_value = ()
+    if failed_call:
+        getattr(service_api, failed_call).side_effect = FakeWindowsError(5, "Access is denied")
+
+    run_cli(monkeypatch, "--target", target, *(("-V",) if verbose else ()))
+
+    service_api.OpenSCManager.assert_called_once_with(None, None, 5)
+    if failed_call == "OpenSCManager":
+        service_api.EnumServicesStatus.assert_not_called()
+        service_api.CloseServiceHandle.assert_not_called()
+    else:
+        manager = service_api.OpenSCManager.return_value
+        service_api.EnumServicesStatus.assert_called_once_with(
+            manager, service_api.SERVICE_WIN32, service_api.SERVICE_STATE_ALL
+        )
+        service_api.CloseServiceHandle.assert_called_once_with(manager)
+    service_api.OpenService.assert_not_called()
+
+    lines = capsys.readouterr().out.splitlines()
+    assert ("Account: ExampleUser" in lines) == (target == "all")
+    assert ("Processes collected: 7" in lines) == (target == "all")
+    assert ("  [Token] Token error" in lines) == verbose
+    assert (f"  [PID: 123] {PROCESS_ERROR}" in lines) == (verbose and target == "all")
+    record_errors = 3 if target == "all" else 1
+    assert f"Collection errors:  {record_errors + int(failed_call is not None)}" in lines
+    if failed_call:
+        assert lines.count(f"Service inventory unavailable: {failed_call}: 5: Access is denied") == 1
+        assert "Findings:           Service checks skipped" in lines
+        assert "Services collected: 0" not in lines
+        assert "No findings from the checks completed." not in lines
+    else:
+        assert "Services collected: 0" in lines
+        assert "Findings:           0" in lines
+        assert "No findings from the checks completed." in lines
+
+
+@pytest.fixture
+def enum_processes(collectors, monkeypatch):
+    win32 = ModuleType("win32")
+    win32.win32process = Mock()
+    win32.win32api = Mock()
+    win32.win32security = Mock()
+    errors = ModuleType("pywintypes")
+    errors.error = FakeWindowsError
+    monkeypatch.setitem(sys.modules, "win32", win32)
+    monkeypatch.setitem(sys.modules, "win32con", ModuleType("win32con"))
+    monkeypatch.setitem(sys.modules, "pywintypes", errors)
+    token = sys.modules["escalene.collectors.windows_token"]
+    monkeypatch.setattr(token, "Get_Token_Information_TU", Mock(), raising=False)
+    monkeypatch.setattr(token, "Look_Up_Account_SID", Mock(), raising=False)
+    module_name = "escalene.collectors.windows_processes"
+    with monkeypatch.context() as context:
+        context.delitem(sys.modules, module_name)
+        real_collector = runpy.run_module(module_name)["collect_processes"]
+    collectors["collect_processes"].side_effect = real_collector
+    return win32.win32process.EnumProcesses
+
+
+@pytest.mark.parametrize("target", ["all", "processes"])
+@pytest.mark.parametrize("fails", [True, False])
+def test_process_enumeration_failure_and_empty_inventory(
+    enum_processes, monkeypatch, capsys, target, fails
+):
+    enum_processes.return_value = ()
+    if fails:
+        enum_processes.side_effect = FakeWindowsError(5, "Access is denied")
+    run_cli(monkeypatch, "--target", target)
+
+    enum_processes.assert_called_once_with()
+    lines = capsys.readouterr().out.splitlines()
+    diagnostic = "Process inventory unavailable: EnumProcesses: 5: Access is denied"
+    assert lines.count(diagnostic) == int(fails)
+    assert ("Processes collected: 0" in lines) == (not fails)
+    if target == "all":
+        assert "Account: ExampleUser" in lines
+        assert "Services collected: 1" in lines
+        assert "Target:   ExampleService" in lines
+        assert f"Collection errors:  {2 + int(fails)}" in lines
 
 
 @pytest.fixture

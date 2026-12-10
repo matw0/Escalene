@@ -1,6 +1,10 @@
 from dataclasses import dataclass
 
 
+class EnumerationError(Exception):
+    """A Windows API call failed before inventory records could be enumerated."""
+
+
 @dataclass(frozen=True)
 class ServiceRecord:
     name: str
@@ -57,4 +61,6 @@ class ScanResult:
     services: tuple[ServiceRecord, ...] = ()
     findings: tuple[Finding, ...] = ()
     processes: tuple[Process, ...] = ()
+    process_enumeration_error: str | None = None
+    service_enumeration_error: str | None = None
 

@@ -2,7 +2,7 @@ from escalene.collectors.windows_services import collect_services
 from escalene.collectors.windows_token import collect_token_context
 from escalene.analyzers.windows_services import analyze_services
 from escalene.collectors.windows_processes import collect_processes
-from escalene.models import Process, ScanResult
+from escalene.models import EnumerationError, Process, ScanResult
 import sys
 import threading
 from contextlib import contextmanager
@@ -90,6 +90,8 @@ def main(args: argparse.Namespace) -> None:
     verbose_token = args.target == "token" and args.verbose
     services = ()
     processes = ()
+    process_enumeration_error = None
+    service_enumeration_error = None
 
     if args.target == "services":
         message = "Collecting data for the service audit"
@@ -107,14 +109,23 @@ def main(args: argparse.Namespace) -> None:
             token = collect_token_context()
 
         if run_services:
-            services = collect_services()
+            try:
+                services = collect_services()
+            except EnumerationError as error:
+                service_enumeration_error = str(error)
 
         if run_processes:
-            processes = collect_processes()
+            try:
+                processes = collect_processes()
+            except EnumerationError as error:
+                process_enumeration_error = str(error)
 
+    process_summary = f"Processes collected: {len(processes)}"
+    if process_enumeration_error is not None:
+        process_summary = f"Process inventory unavailable: {process_enumeration_error}"
     if args.target == "processes":
-        print(f"\nProcesses collected: {len(processes)}")
-        if args.verbose:
+        print(f"\n{process_summary}")
+        if args.verbose and process_enumeration_error is None:
             visible_processes = [
                 process
                 for process in processes
@@ -170,9 +181,11 @@ def main(args: argparse.Namespace) -> None:
     if not run_services:
         return None
 
-    findings = analyze_services(services, token) 
+    findings = analyze_services(services, token) if service_enumeration_error is None else ()
     scan = ScanResult(
-        token=token, services=services, findings=findings, processes=processes
+        token=token, services=services, findings=findings, processes=processes,
+        process_enumeration_error=process_enumeration_error,
+        service_enumeration_error=service_enumeration_error,
     )
 
     token_error_count = len(token.collection_errors)
@@ -180,16 +193,23 @@ def main(args: argparse.Namespace) -> None:
     process_error_count = sum(
         len(process.collection_errors) for process in scan.processes
     )
-    collection_error_count = token_error_count + service_error_count + process_error_count
+    record_error_count = token_error_count + service_error_count + process_error_count
+    enumeration_errors = (scan.process_enumeration_error, scan.service_enumeration_error)
+    collection_error_count = record_error_count + sum(error is not None for error in enumeration_errors)
 
     print("\nScan summary")
-    print(f"Services collected: {len(scan.services)}")
+    if scan.service_enumeration_error is None:
+        print(f"Services collected: {len(scan.services)}")
+        findings_summary = str(len(scan.findings))
+    else:
+        print(f"Service inventory unavailable: {scan.service_enumeration_error}")
+        findings_summary = "Service checks skipped"
     if run_processes:
-        print(f"Processes collected: {len(scan.processes)}")
-    print(f"Findings:           {len(scan.findings)}")
+        print(process_summary)
+    print(f"Findings:           {findings_summary}")
     print(f"Collection errors:  {collection_error_count}")
 
-    if args.verbose and collection_error_count:
+    if args.verbose and record_error_count:
         print("\nCollection error details")
 
         for error in token.collection_errors:
@@ -201,7 +221,7 @@ def main(args: argparse.Namespace) -> None:
 
         print_process_errors(scan.processes)
 
-    if not scan.findings:
+    if scan.service_enumeration_error is None and not scan.findings:
         print("\nNo findings from the checks completed.")
 
     for finding in scan.findings:
@@ -220,7 +240,7 @@ def main(args: argparse.Namespace) -> None:
                 print(f"  - {limitation}")   
 
 
-if __name__ == "__main__":
+def cli() -> None:
     parser = argparse.ArgumentParser(
         description="""Escalene is a read-only Windows security auditing tool. It inventories local services, reports the current user’s access context, and highlights permission findings for review.""", add_help=False,)
     parser.add_argument(
@@ -229,11 +249,11 @@ if __name__ == "__main__":
         help="Show help dropdown menus",
     )
     parser.add_argument(
-    "-V",
-    "--verbose",
-    action="store_true",
-    help="Show detailed collection errors",
-)
+        "-V",
+        "--verbose",
+        action="store_true",
+        help="Show detailed collection errors",
+    )
     parser.add_argument(
         "-T",
         "--target",
@@ -255,4 +275,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     main(args)
 
-    
+
+if __name__ == "__main__":
+    cli()
