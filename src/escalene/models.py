@@ -46,6 +46,7 @@ class Token:
     is_local_admin: bool | None = None
     collection_errors: tuple[str, ...] = ()
     privileges: tuple[TokenPrivilege, ...] | None = None
+    enumeration_error: str | None = None
 
 @dataclass(frozen=True)
 class Process:

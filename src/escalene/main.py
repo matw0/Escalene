@@ -8,6 +8,12 @@ import threading
 from contextlib import contextmanager
 from itertools import cycle
 import argparse
+import json
+from dataclasses import asdict
+from functools import partial
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import TextIO
 
 
 BANNER = r"""
@@ -75,18 +81,16 @@ def spinner(message: str):
         sys.stderr.flush()
 
 
-def print_process_errors(processes: tuple[Process, ...]) -> None:
+def print_process_errors(processes: tuple[Process, ...], stream: TextIO) -> None:
     for process in processes:
         for error in process.collection_errors:
-            print(f"  [PID: {process.PID}] {error}")
+            print(f"  [PID: {process.PID}] {error}", file=stream)
 
 
-def main(args: argparse.Namespace) -> None:
-    print(BANNER)
-
+def collect_scan(args: argparse.Namespace) -> ScanResult:
+    token = None
     run_services = args.target in ("all", "services")
     run_processes = args.target in ("all", "processes")
-    show_token = args.target in ("all", "token")
     verbose_token = args.target == "token" and args.verbose
     services = ()
     processes = ()
@@ -120,50 +124,68 @@ def main(args: argparse.Namespace) -> None:
             except EnumerationError as error:
                 process_enumeration_error = str(error)
 
+    findings = analyze_services(services, token) if run_services and service_enumeration_error is None else ()
+    return ScanResult(
+        token=token, services=services, findings=findings, processes=processes,
+        process_enumeration_error=process_enumeration_error,
+        service_enumeration_error=service_enumeration_error,
+    )
+
+
+def render_text(scan: ScanResult, args: argparse.Namespace, stream: TextIO) -> None:
+    line = partial(print, file=stream)
+    line(BANNER)
+    token = scan.token
+    processes = scan.processes
+    process_enumeration_error = scan.process_enumeration_error
+    run_services = args.target in ("all", "services")
+    run_processes = args.target in ("all", "processes")
+    show_token = args.target in ("all", "token")
+    verbose_token = args.target == "token" and args.verbose
     process_summary = f"Processes collected: {len(processes)}"
     if process_enumeration_error is not None:
         process_summary = f"Process inventory unavailable: {process_enumeration_error}"
     if args.target == "processes":
-        print(f"\n{process_summary}")
+        line(f"\n{process_summary}")
         if args.verbose and process_enumeration_error is None:
             visible_processes = [
                 process
                 for process in processes
                 if process.name or process.run_as_account or process.exec_path
             ]
-            print(f"Records shown: {len(visible_processes)}")
-            print(f"PID-only records hidden: {len(processes) - len(visible_processes)}")
+            line(f"Records shown: {len(visible_processes)}")
+            line(f"PID-only records hidden: {len(processes) - len(visible_processes)}")
             if processes and not visible_processes:
-                print("No process metadata available to display")
+                line("No process metadata available to display")
 
             for process in visible_processes:
                 PID = process.PID
                 name = process.name or "Unavailable"
                 path = process.exec_path or "Unavailable"
                 run_as_account = process.run_as_account or "Unavailable"
-                print(f"{PID:>7}  {name:<28}  {run_as_account:<32}  {path}")
+                line(f"{PID:>7}  {name:<28}  {run_as_account:<32}  {path}")
             if any(process.collection_errors for process in processes):
-                print("\nCollection error details")
-                print_process_errors(processes)
+                line("\nCollection error details")
+                print_process_errors(processes, stream)
         return None
 
     if show_token:
-        print(f"\nAccount: {token.account_name}")
-        print(f"Elevated: {token.is_elevated}")
-        print(f"Integrity: {token.integrity_level}")
-        print(f"Collection errors: {len(token.collection_errors)}\n")
+        line(f"\nAccount: {token.account_name}")
+        line(f"Elevated: {token.is_elevated}")
+        line(f"Integrity: {token.integrity_level}")
+        line(f"Collection errors: {len(token.collection_errors)}\n")
 
         if verbose_token:
             admin_status = "Unavailable"
             if token.is_local_admin is not None:
                 admin_status = "Yes" if token.is_local_admin else "No"
-            print(f"User SID: {token.user_SID or 'Unavailable'}")
-            print(f"Administrators group enabled in effective token: {admin_status}")
-            print("Privileges:")
+            line(f"User SID: {token.user_SID or 'Unavailable'}")
+            line(f"Administrators group enabled in effective token: {admin_status}")
+            line("Privileges:")
             if token.privileges is None:
-                print("  Privilege inventory unavailable")
+                line("  Privilege inventory unavailable")
             elif not token.privileges:
-                print("  No privileges present")
+                line("  No privileges present")
             else:
                 rows = sorted(
                     (
@@ -173,20 +195,13 @@ def main(args: argparse.Namespace) -> None:
                     for privilege in token.privileges
                 )
                 for name, state in rows:
-                    print(f"  {name}: {state}")
+                    line(f"  {name}: {state}")
             for error in token.collection_errors:
-                print(f"  [Token] {error}")
+                line(f"  [Token] {error}")
 
 
     if not run_services:
         return None
-
-    findings = analyze_services(services, token) if service_enumeration_error is None else ()
-    scan = ScanResult(
-        token=token, services=services, findings=findings, processes=processes,
-        process_enumeration_error=process_enumeration_error,
-        service_enumeration_error=service_enumeration_error,
-    )
 
     token_error_count = len(token.collection_errors)
     service_error_count = sum(len(service.collection_errors) for service in scan.services)
@@ -197,47 +212,104 @@ def main(args: argparse.Namespace) -> None:
     enumeration_errors = (scan.process_enumeration_error, scan.service_enumeration_error)
     collection_error_count = record_error_count + sum(error is not None for error in enumeration_errors)
 
-    print("\nScan summary")
+    line("\nScan summary")
     if scan.service_enumeration_error is None:
-        print(f"Services collected: {len(scan.services)}")
+        line(f"Services collected: {len(scan.services)}")
         findings_summary = str(len(scan.findings))
     else:
-        print(f"Service inventory unavailable: {scan.service_enumeration_error}")
+        line(f"Service inventory unavailable: {scan.service_enumeration_error}")
         findings_summary = "Service checks skipped"
     if run_processes:
-        print(process_summary)
-    print(f"Findings:           {findings_summary}")
-    print(f"Collection errors:  {collection_error_count}")
+        line(process_summary)
+    line(f"Findings:           {findings_summary}")
+    line(f"Collection errors:  {collection_error_count}")
 
     if args.verbose and record_error_count:
-        print("\nCollection error details")
+        line("\nCollection error details")
 
         for error in token.collection_errors:
-            print(f"  [Token] {error}")
+            line(f"  [Token] {error}")
 
         for service in scan.services:
             for error in service.collection_errors:
-                print(f"[!]--------[Service: {service.name}] {error}")
+                line(f"[!]--------[Service: {service.name}] {error}")
 
-        print_process_errors(scan.processes)
+        print_process_errors(scan.processes, stream)
 
     if scan.service_enumeration_error is None and not scan.findings:
-        print("\nNo findings from the checks completed.")
+        line("\nNo findings from the checks completed.")
 
     for finding in scan.findings:
-        print(f"\nID:       {finding.finding_id}")
-        print(f"Title:    {finding.title}")
-        print(f"Target:   {finding.target}")
-        print(f"Severity: {finding.severity}")
-        print(f"Description: {finding.description}")
-        print("Evidence:")
+        line(f"\nID:       {finding.finding_id}")
+        line(f"Title:    {finding.title}")
+        line(f"Target:   {finding.target}")
+        line(f"Severity: {finding.severity}")
+        line(f"Description: {finding.description}")
+        line("Evidence:")
         for evidence_item in finding.evidence:
-            print(f"  - {evidence_item}")
-        print(f"Remediation: {finding.remediation}")
+            line(f"  - {evidence_item}")
+        line(f"Remediation: {finding.remediation}")
         if finding.limitations:
-            print("Limitations:")
+            line("Limitations:")
             for limitation in finding.limitations:
-                print(f"  - {limitation}")   
+                line(f"  - {limitation}")
+
+
+def inventory(records, requested: bool, error: str | None = None) -> dict:
+    status = "collected" if requested else "not_requested"
+    if error is not None:
+        status = "unavailable"
+    return {"status": status, "records": [asdict(record) for record in records], "error": error}
+
+
+def render_json(scan: ScanResult, target: str, stream: TextIO) -> None:
+    token = scan.token
+    token_error = token.enumeration_error if token is not None else None
+    report = {
+        "schema_version": 1,
+        "target": target,
+        "inventories": {
+            "token": inventory([token] if token is not None and token_error is None else [],
+                               token is not None, token_error),
+            "services": inventory(scan.services, target in ("all", "services"),
+                                  scan.service_enumeration_error),
+            "processes": inventory(scan.processes, target in ("all", "processes"),
+                                   scan.process_enumeration_error),
+        },
+        "findings": [asdict(finding) for finding in scan.findings],
+    }
+    json.dump(report, stream, indent=2)
+    stream.write("\n")
+
+
+def main(args: argparse.Namespace) -> None:
+    scan = collect_scan(args)
+
+    def render(stream: TextIO) -> None:
+        if getattr(args, "format", "text") == "json":
+            render_json(scan, args.target, stream)
+        else:
+            render_text(scan, args, stream)
+
+    output = getattr(args, "output", None)
+    if output is None:
+        render(sys.stdout)
+        return
+
+    destination = Path(output)
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=destination.parent,
+                                delete=False) as stream:
+            temporary = Path(stream.name)
+            render(stream)
+        temporary.replace(destination)
+    except (OSError, UnicodeError) as error:
+        print(f"Cannot write report to {destination}: {error}", file=sys.stderr)
+        raise SystemExit(1) from error
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def cli() -> None:
@@ -261,12 +333,10 @@ def cli() -> None:
         default="all",
         help="Choose which local checks to run - (default:all)",
     )
-    # parser.add_argument(
-    #     "--script",
-    #     choices=("all", "services", "token", "processes"),
-    #     default="all",
-    #     help="Choose which local checks to run - (default:all)",
-    # )
+    parser.add_argument("--format", choices=("text", "json"), default="text",
+                        help="Report format (default: text)")
+    parser.add_argument("--output", type=Path, metavar="PATH",
+                        help="Write the report to a UTF-8 file")
 
     if len(sys.argv) == 1:
         parser.print_help()

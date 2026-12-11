@@ -16,15 +16,28 @@ escalene --target all -V
 python -m escalene.main --target all -V
 ```
 
-## Current status
+## Reports
 
-Escalene currently performs read-only local Windows service enumeration. It
-collects service state, startup type, execution account and binary command line.
-It also checks whether the current effective token can obtain
-`SERVICE_CHANGE_CONFIG` access.
+Escalene inventories the current token, Windows services, and running processes
+using read-only queries. Its service permission check asks Windows whether
+the current token can obtain `SERVICE_CHANGE_CONFIG` access and closes the
+handle without changing the service configuration.
+Use `--target token`, `services`, or `processes` to select an inventory.
+Text is the default format. To pipe JSON into PowerShell or save a UTF-8 report:
 
-The project does not currently exploit findings or modify service
-configurations. Permission results still require analysis alongside the current token context and service execution account.
-Eventually the tool will be dependent on user input, including flags, helping to filter for misconfigurations and potential privilege escalation.
+```powershell
+escalene --target all --format json | ConvertFrom-Json
+escalene --target all --format json --output report.json
+escalene --target processes -V --output processes.txt
+```
 
-Once service collection and analyis is complete and reliable, processes enumeration will be implemented next.
+Schema version 1 contains `schema_version`, `target`, `inventories`, and
+`findings`. Each inventory has a `status` of `collected`, `unavailable`, or
+`not_requested`, a `records` array, and an `error` string when enumeration
+failed. A collected inventory may be empty. Individual records include their
+collection errors. Service analysis also collects token context. Use
+`--target token -V` to include the token privilege inventory.
+
+Progress messages go to stderr. With `--output`, the report goes to the
+specified file, replacing it after rendering succeeds. A file-write error
+produces a diagnostic on stderr and a nonzero exit code.
