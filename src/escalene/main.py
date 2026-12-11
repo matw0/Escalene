@@ -2,7 +2,9 @@ from escalene.collectors.windows_services import collect_services
 from escalene.collectors.windows_token import collect_token_context
 from escalene.analyzers.windows_services import analyze_services
 from escalene.collectors.windows_processes import collect_processes
-from escalene.models import EnumerationError, Process, ScanResult
+from escalene.collectors.windows_tasks import collect_tasks
+from escalene.collectors.windows_startup import collect_startup
+from escalene.models import EnumerationError, MetadataInventory, Process, ScanResult
 import sys
 import threading
 from contextlib import contextmanager
@@ -94,6 +96,8 @@ def collect_scan(args: argparse.Namespace) -> ScanResult:
     verbose_token = args.target == "token" and args.verbose
     services = ()
     processes = ()
+    tasks = None
+    startup = None
     process_enumeration_error = None
     service_enumeration_error = None
 
@@ -103,13 +107,17 @@ def collect_scan(args: argparse.Namespace) -> ScanResult:
         message = "Collecting token information"
     elif args.target == "processes":
         message = "Collecting current processes information"
+    elif args.target == "tasks":
+        message = "Collecting scheduled task metadata"
+    elif args.target == "startup":
+        message = "Collecting startup registry entries"
     else:
-        message = "Processing audit for token, service and process enumeration"
+        message = "Collecting all local inventories"
 
     with spinner(message):
         if verbose_token:
             token = collect_token_context(include_privileges=True)
-        elif args.target != "processes":
+        elif args.target in ("token", "services", "all"):
             token = collect_token_context()
 
         if run_services:
@@ -124,11 +132,17 @@ def collect_scan(args: argparse.Namespace) -> ScanResult:
             except EnumerationError as error:
                 process_enumeration_error = str(error)
 
+        if args.target in ("all", "tasks"):
+            tasks = collect_tasks()
+        if args.target in ("all", "startup"):
+            startup = collect_startup()
+
     findings = analyze_services(services, token) if run_services and service_enumeration_error is None else ()
     return ScanResult(
         token=token, services=services, findings=findings, processes=processes,
         process_enumeration_error=process_enumeration_error,
         service_enumeration_error=service_enumeration_error,
+        tasks=tasks, startup=startup,
     )
 
 
@@ -142,6 +156,22 @@ def render_text(scan: ScanResult, args: argparse.Namespace, stream: TextIO) -> N
     run_processes = args.target in ("all", "processes")
     show_token = args.target in ("all", "token")
     verbose_token = args.target == "token" and args.verbose
+
+    def metadata_heading(label: str, result: MetadataInventory) -> None:
+        line(f"{label} ({result.status}): {len(result.records)}")
+        for error in result.errors:
+            line(f"  {error}")
+
+    if scan.tasks is not None:
+        metadata_heading("Scheduled tasks", scan.tasks)
+        if args.verbose or args.target == "tasks":
+            for task in scan.tasks.records:
+                line(f"  {task.path} | {task.state} | enabled={task.enabled}")
+    if scan.startup is not None:
+        metadata_heading("Startup entries", scan.startup)
+        if args.verbose or args.target == "startup":
+            for entry in scan.startup.records:
+                line(f"  {entry.hive}\\{entry.key} ({entry.view}) | {entry.name} | {entry.command}")
     process_summary = f"Processes collected: {len(processes)}"
     if process_enumeration_error is not None:
         process_summary = f"Process inventory unavailable: {process_enumeration_error}"
@@ -211,6 +241,8 @@ def render_text(scan: ScanResult, args: argparse.Namespace, stream: TextIO) -> N
     record_error_count = token_error_count + service_error_count + process_error_count
     enumeration_errors = (scan.process_enumeration_error, scan.service_enumeration_error)
     collection_error_count = record_error_count + sum(error is not None for error in enumeration_errors)
+    collection_error_count += sum(len(result.errors) for result in (scan.tasks, scan.startup)
+                                  if result is not None)
 
     line("\nScan summary")
     if scan.service_enumeration_error is None:
@@ -275,11 +307,20 @@ def render_json(scan: ScanResult, target: str, stream: TextIO) -> None:
                                   scan.service_enumeration_error),
             "processes": inventory(scan.processes, target in ("all", "processes"),
                                    scan.process_enumeration_error),
+            "tasks": metadata_inventory(scan.tasks),
+            "startup": metadata_inventory(scan.startup),
         },
         "findings": [asdict(finding) for finding in scan.findings],
     }
     json.dump(report, stream, indent=2)
     stream.write("\n")
+
+
+def metadata_inventory(result: MetadataInventory | None) -> dict:
+    if result is None:
+        return inventory((), False)
+    return {"status": result.status, "records": [asdict(record) for record in result.records],
+            "error": "\n".join(result.errors) or None}
 
 
 def main(args: argparse.Namespace) -> None:
@@ -329,7 +370,7 @@ def cli() -> None:
     parser.add_argument(
         "-T",
         "--target",
-        choices=("all", "services", "token", "processes"),
+        choices=("all", "services", "token", "processes", "tasks", "startup"),
         default="all",
         help="Choose which local checks to run - (default:all)",
     )

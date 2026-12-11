@@ -57,6 +57,36 @@ class Process:
     run_as_account: str | None = None
 
 @dataclass(frozen=True)
+class ScheduledTask:
+    path: str
+    state: str
+    enabled: bool
+
+
+@dataclass(frozen=True)
+class StartupEntry:
+    hive: str
+    key: str
+    view: str
+    name: str
+    command: str
+
+
+@dataclass(frozen=True)
+class MetadataInventory[T]:
+    records: tuple[T, ...] = ()
+    errors: tuple[str, ...] = ()
+    # A successfully read source can be empty even when a sibling is inaccessible.
+    source_read: bool = False
+
+    @property
+    def status(self) -> str:
+        if not self.errors:
+            return "collected"
+        return "partial" if self.source_read or self.records else "unavailable"
+
+
+@dataclass(frozen=True)
 class ScanResult:
     token: Token | None = None
     services: tuple[ServiceRecord, ...] = ()
@@ -64,4 +94,6 @@ class ScanResult:
     processes: tuple[Process, ...] = ()
     process_enumeration_error: str | None = None
     service_enumeration_error: str | None = None
+    tasks: MetadataInventory[ScheduledTask] | None = None
+    startup: MetadataInventory[StartupEntry] | None = None
 

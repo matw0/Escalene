@@ -18,21 +18,23 @@ python -m escalene.main --target all -V
 
 ## Reports
 
-Escalene inventories the current token, Windows services, and running processes
+Escalene inventories the current token, services, running processes, scheduled tasks, and startup registry entries
 using read-only queries. Its service permission check asks Windows whether
 the current token can obtain `SERVICE_CHANGE_CONFIG` access and closes the
 handle without changing the service configuration.
-Use `--target token`, `services`, or `processes` to select an inventory.
+Use `--target token`, `services`, `processes`, `tasks`, or `startup` to select an inventory.
 Text is the default format. To pipe JSON into PowerShell or save a UTF-8 report:
 
 ```powershell
 escalene --target all --format json | ConvertFrom-Json
 escalene --target all --format json --output report.json
 escalene --target processes -V --output processes.txt
+escalene --target tasks
+escalene --target startup --format json
 ```
 
 Schema version 1 contains `schema_version`, `target`, `inventories`, and
-`findings`. Each inventory has a `status` of `collected`, `unavailable`, or
+`findings`. Each inventory has a `status` of `collected`, `partial`, `unavailable`, or
 `not_requested`, a `records` array, and an `error` string when enumeration
 failed. A collected inventory may be empty. Individual records include their
 collection errors. Service analysis also collects token context. Use
@@ -41,3 +43,19 @@ collection errors. Service analysis also collects token context. Use
 Progress messages go to stderr. With `--output`, the report goes to the
 specified file, replacing it after rendering succeeds. A file-write error
 produces a diagnostic on stderr and a nonzero exit code.
+
+## Scheduled tasks and startup metadata
+
+`tasks` traverses accessible folders in the local Task Scheduler, including
+hidden tasks, and reports each task's path, state, and enabled flag.
+`startup` lists string values from the current user and local machine
+`Software\Microsoft\Windows\CurrentVersion\Run` and `RunOnce` keys. Each record
+includes the hive, key, registry view, value name, and command as stored.
+Environment variables in commands are preserved. On 64-bit Windows, the
+collector reads both machine views and reads the shared user keys once.
+
+Both inventories are included in `--target all`. A targeted text report shows
+individual entries. Use `--target all -V` to include those entries in combined
+text output. Inaccessible folders or keys produce diagnostics. A `partial`
+inventory preserves results from accessible sources. Missing startup keys
+count as empty sources.
