@@ -18,11 +18,11 @@ python -m escalene.main --target all -V
 
 ## Reports
 
-Escalene inventories the current token, services, running processes, scheduled tasks, and startup registry entries
+Escalene inventories system information, the current token, services, running processes, scheduled tasks, and startup registry entries
 using read-only queries. Its service permission check asks Windows whether
 the current token can obtain `SERVICE_CHANGE_CONFIG` access and closes the
 handle without changing the service configuration.
-Use `--target token`, `services`, `processes`, `tasks`, or `startup` to select an inventory.
+Use `--target system`, `token`, `services`, `processes`, `tasks`, or `startup` to select an inventory.
 Text is the default format. To pipe JSON into PowerShell or save a UTF-8 report:
 
 ```powershell
@@ -63,6 +63,30 @@ privileges and `null` if collection is unavailable or was skipped.
 Progress messages go to stderr. With `--output`, the report goes to the
 specified file, replacing it after rendering succeeds. A file-write error
 produces a diagnostic on stderr and a nonzero exit code.
+
+## Windows system information
+
+The `system` target reports the Windows edition, display version, OS build
+number, Update Build Revision (UBR), and native OS architecture. It runs
+read-only registry and process queries and is included in `--target all`.
+
+```powershell
+escalene --target system
+escalene --target system -V
+escalene --target system --format json
+escalene --target system --format json --output system.json
+```
+
+Verbose text shows collection sources and field-specific diagnostics. Schema v1
+JSON reports the fields under `inventories.system`. A partial result preserves
+the available fields and uses `null` for missing fields. A reported UBR of `0`
+is a valid value. If every field is unavailable, the inventory has an
+`unavailable` status and an empty `records` array.
+
+Older Windows releases may lack `DisplayVersion` or the `IsWow64Process2`
+architecture query. Escalene uses the native architecture reported by Windows
+and marks the field unavailable when the query cannot confirm it.
+[Windows architecture query documentation](https://learn.microsoft.com/en-us/windows/win32/api/wow64apiset/nf-wow64apiset-iswow64process2)
 
 ## Scheduled tasks and startup metadata
 

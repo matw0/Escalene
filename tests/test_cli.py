@@ -25,6 +25,10 @@ def collectors(monkeypatch):
             "windows_startup",
             models.MetadataInventory((models.StartupEntry("HKCU", "Run", "shared", "App", "%TEMP%/App"),))
         ),
+        "collect_system": (
+            "windows_system",
+            models.MetadataInventory((models.SystemInfo("Professional", "24H2", 26100, 0, "x64"),)),
+        ),
         "collect_token_context": (
             "windows_token",
             models.Token(account_name="ExampleUser", collection_errors=("Token error",)),
@@ -126,8 +130,11 @@ def test_all_collects_processes_and_reports_summary(
     assert scan_result.call_args.kwargs["processes"] == (
         collectors["collect_processes"].return_value
     )
+    assert scan_result.call_args.kwargs["system"] == collectors["collect_system"].return_value
 
     output = capsys.readouterr().out
+    assert "Windows system (collected)" in output
+    assert "Native OS architecture: x64" in output
     assert "Account: ExampleUser" in output
     assert "Services collected: 1" in output
     assert "Processes collected: 7" in output.splitlines()
@@ -802,14 +809,14 @@ def test_token_reports_empty_or_unavailable_group_inventory(
     security.LookupAccountSid.assert_called_once()
 
 
-@pytest.mark.parametrize("target", ["all", "services", "token", "processes", "tasks", "startup"])
+@pytest.mark.parametrize("target", ["all", "services", "token", "processes", "tasks", "startup", "system"])
 def test_json_report_contains_requested_inventories(collectors, monkeypatch, capsys, target):
     run_cli(monkeypatch, "--target", target, "--format", "json")
     report = json.loads(capsys.readouterr().out)
     assert report["target"] == target
     assert report["schema_version"] == 1
     inventories = report["inventories"]
-    for name in ("token", "services", "processes", "tasks", "startup"):
+    for name in ("token", "services", "processes", "tasks", "startup", "system"):
         requested = target in ("all", name) or (target == "services" and name == "token")
         assert inventories[name]["status"] == ("collected" if requested else "not_requested")
         assert bool(inventories[name]["records"]) == requested
@@ -823,9 +830,71 @@ def test_json_report_contains_requested_inventories(collectors, monkeypatch, cap
         assert inventories["tasks"]["records"] == [{"path": r"\Folder\Daily", "state": "ready", "enabled": True}]
     if target in ("all", "startup"):
         assert inventories["startup"]["records"][0]["command"] == "%TEMP%/App"
-    if target in ("tasks", "startup"):
+    if target in ("all", "system"):
+        assert inventories["system"]["records"] == [{
+            "edition": "Professional",
+            "display_version": "24H2",
+            "build_number": 26100,
+            "update_build_revision": 0,
+            "native_architecture": "x64",
+        }]
+    if target in ("tasks", "startup", "system"):
+        assert report["findings"] == []
         for name, collector in collectors.items():
             assert collector.call_count == int(name == f"collect_{target}")
+
+
+@pytest.mark.parametrize("verbose", [False, True])
+def test_system_text_shows_evidence_and_verbose_diagnostics(collectors, monkeypatch, capsys, verbose):
+    error = "DisplayVersion: registry value is missing"
+    collectors["collect_system"].return_value = models.MetadataInventory(
+        (models.SystemInfo("Professional", None, 26100, 0, "ARM64"),), (error,),
+    )
+    args = ("-V",) if verbose else ()
+    run_cli(monkeypatch, "--target", "system", *args)
+
+    output = capsys.readouterr().out
+    assert "Windows system (partial)" in output
+    assert "Edition: Professional" in output
+    assert "Display version: Unavailable" in output
+    assert "OS build number: 26100" in output
+    assert "Update Build Revision: 0" in output
+    assert "Native OS architecture: ARM64" in output
+    assert (r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" in output) == verbose
+    assert ("IsWow64Process2" in output) == verbose
+    assert (error in output) == verbose
+
+
+def test_system_json_partial_and_unavailable_reports(collectors, monkeypatch, capsys, tmp_path):
+    error = "EditionID: registry value is missing"
+    collectors["collect_system"].return_value = models.MetadataInventory(
+        (models.SystemInfo(update_build_revision=0),), (error,),
+    )
+    output = tmp_path / "system.json"
+    run_cli(monkeypatch, "--target", "system", "--format", "json", "--output", str(output))
+
+    assert capsys.readouterr().out == ""
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["schema_version"] == 1
+    assert report["inventories"]["system"] == {
+        "status": "partial",
+        "records": [{
+            "edition": None,
+            "display_version": None,
+            "build_number": None,
+            "update_build_revision": 0,
+            "native_architecture": None,
+        }],
+        "error": error,
+    }
+
+    collectors["collect_system"].return_value = models.MetadataInventory(errors=("all system queries failed",))
+    run_cli(monkeypatch, "--target", "all", "--format", "json")
+    inventories = json.loads(capsys.readouterr().out)["inventories"]
+    assert inventories["system"] == {
+        "status": "unavailable", "records": [], "error": "all system queries failed",
+    }
+    assert inventories["processes"]["status"] == "collected"
 
 
 @pytest.mark.parametrize("target, expected", [("tasks", "Daily"), ("startup", "%TEMP%/App")])

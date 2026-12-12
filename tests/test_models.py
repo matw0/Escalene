@@ -1,6 +1,6 @@
 import pytest
 
-from escalene.models import Finding, ServiceRecord, Token, TokenPrivilege
+from escalene.models import Finding, ScanResult, ServiceRecord, SystemInfo, Token, TokenPrivilege
 from escalene.privilege_metadata import PRIVILEGE_DESCRIPTIONS
 
 
@@ -68,3 +68,14 @@ def test_privilege_descriptions_are_read_only():
 
     with pytest.raises(TypeError):
         PRIVILEGE_DESCRIPTIONS[name] = "Replacement"
+
+
+def test_system_info_uses_unavailable_defaults():
+    info = SystemInfo()
+
+    assert info.edition is None
+    assert info.display_version is None
+    assert info.build_number is None
+    assert info.update_build_revision is None
+    assert info.native_architecture is None
+    assert ScanResult().system is None
