@@ -421,6 +421,9 @@ def token_api(collectors, monkeypatch):
     win32.win32api = Mock()
     win32.win32security = Mock()
     security = win32.win32security
+    security.TokenElevationTypeDefault = 1
+    security.TokenElevationTypeFull = 2
+    security.TokenElevationTypeLimited = 3
     constants = ModuleType("win32con")
     constants.TOKEN_QUERY = 8
     constants.SE_PRIVILEGE_ENABLED_BY_DEFAULT = 1
@@ -442,6 +445,7 @@ def token_api(collectors, monkeypatch):
     token_info = {
         security.TokenUser: (sid, 0),
         security.TokenElevation: 1,
+        security.TokenElevationType: security.TokenElevationTypeFull,
         security.TokenIntegrityLevel: (integrity_sid, 0),
         security.TokenPrivileges: (),
     }
@@ -470,6 +474,81 @@ def token_api(collectors, monkeypatch):
         win32.win32api.CloseHandle.assert_called_once_with(token)
     else:
         win32.win32api.CloseHandle.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("rid", "label"),
+    [
+        (0x0000, "Untrusted"),
+        (0x1000, "Low"),
+        (0x2000, "Medium"),
+        (0x2100, "Medium Plus"),
+        (0x3000, "High"),
+        (0x4000, "System"),
+        (0x5000, "Protected Process"),
+        (0x6ABC, "Unknown (0x6abc)"),
+    ],
+)
+def test_token_integrity_uses_last_sid_subauthority(collectors, token_api, rid, label):
+    security, _, token_info = token_api
+    integrity_sid, _ = token_info[security.TokenIntegrityLevel]
+    integrity_sid.GetSubAuthorityCount.return_value = 3
+    integrity_sid.GetSubAuthority.return_value = rid
+
+    token = collectors["collect_token_context"]()
+
+    assert token.integrity_level == label
+    integrity_sid.GetSubAuthority.assert_called_once_with(2)
+
+
+@pytest.mark.parametrize(
+    ("value", "label"), [(1, "Default"), (2, "Full"), (3, "Limited"), (99, "Unknown (99)")]
+)
+def test_token_elevation_type_is_read_independently_of_token_elevation(
+    collectors, token_api, value, label
+):
+    security, _, token_info = token_api
+    token_info[security.TokenElevation] = 0
+    token_info[security.TokenElevationType] = value
+
+    token = collectors["collect_token_context"]()
+
+    assert token.elevation_type == label
+    assert token.is_elevated is False
+    assert not token.collection_errors
+
+
+@pytest.mark.parametrize("report_format", ["text", "json"])
+@pytest.mark.parametrize(
+    "failed_query", [None, "TokenElevation", "TokenElevationType", "TokenIntegrityLevel"]
+)
+def test_token_summary_reports_integrity_and_elevation_type_independently(
+    token_api, monkeypatch, capsys, report_format, failed_query
+):
+    security, _, token_info = token_api
+    if failed_query is not None:
+        token_info[getattr(security, failed_query)] = FakeWindowsError(5, "Access is denied")
+
+    run_cli(monkeypatch, "--target", "token", "--format", report_format)
+
+    output = capsys.readouterr().out
+    is_elevated = None if failed_query == "TokenElevation" else True
+    elevation_type = None if failed_query == "TokenElevationType" else "Full"
+    integrity_level = None if failed_query == "TokenIntegrityLevel" else "Medium"
+    if report_format == "json":
+        (token,) = json.loads(output)["inventories"]["token"]["records"]
+        assert token["is_elevated"] is is_elevated
+        assert token["elevation_type"] == elevation_type
+        assert token["integrity_level"] == integrity_level
+        assert token["collection_errors"] == (
+            [f"{failed_query}\\5: Access is denied"] if failed_query else []
+        )
+    else:
+        lines = output.splitlines()
+        assert f"Elevated: {is_elevated}" in lines
+        assert f"Elevation type: {elevation_type or 'Unavailable'}" in lines
+        assert f"Integrity: {integrity_level or 'Unavailable'}" in lines
+        assert f"Collection errors: {int(failed_query is not None)}" in lines
 
 
 def test_verbose_token_reports_current_privilege_states(

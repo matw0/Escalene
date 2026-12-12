@@ -37,7 +37,13 @@ Schema version 1 contains `schema_version`, `target`, `inventories`, and
 `findings`. Each inventory has a `status` of `collected`, `partial`, `unavailable`, or
 `not_requested`, a `records` array, and an `error` string when enumeration
 failed. A collected inventory may be empty. Individual records include their
-collection errors. Service analysis also collects token context. Use
+collection errors. Service analysis also collects token context.
+
+The token summary reports whether the current process token is elevated, its
+elevation type (`Default`, `Full`, or `Limited`), and its integrity level. An
+unrecognized elevation type appears as `Unknown (<value>)`. JSON includes these
+fields as `is_elevated`, `elevation_type`, and `integrity_level`. If one query
+fails, its JSON field is `null` and the report records a collection error. Use
 `--target token -V` to include the token privilege inventory.
 
 Progress messages go to stderr. With `--output`, the report goes to the

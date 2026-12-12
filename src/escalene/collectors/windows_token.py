@@ -18,6 +18,15 @@ def Get_Token_Information_TU(token_handle):
 def Get_Token_Information_IE(token_handle):
     return bool(win32security.GetTokenInformation(token_handle, win32security.TokenElevation))
 
+def get_token_elevation_type(token_handle) -> str:
+    value = win32security.GetTokenInformation(token_handle, win32security.TokenElevationType)
+    labels = {
+        win32security.TokenElevationTypeDefault: "Default",
+        win32security.TokenElevationTypeFull: "Full",
+        win32security.TokenElevationTypeLimited: "Limited",
+    }
+    return labels.get(value, f"Unknown ({value})")
+
 def Get_Token_Information_IL(token_handle):
         IL_SID = (win32security.GetTokenInformation(token_handle, win32security.TokenIntegrityLevel))[0]
         count = IL_SID.GetSubAuthorityCount()
@@ -79,6 +88,7 @@ def collect_token_context(*, include_privileges: bool = False) -> Token:
     account_name = "Unknown"
     user_SID_UP = None
     is_elevated = None
+    elevation_type = None
     integrity_level = None
     is_local_admin = None
     token_h = None
@@ -118,6 +128,11 @@ def collect_token_context(*, include_privileges: bool = False) -> Token:
                 collection_errors.append(f"TokenElevation\\{error.winerror}: {error.strerror}",)
 
             try:
+                elevation_type = get_token_elevation_type(token_h)
+            except pywintypes.error as error:
+                collection_errors.append(f"TokenElevationType\\{error.winerror}: {error.strerror}")
+
+            try:
                 integrity_level = Get_Token_Information_IL(token_h)
             except pywintypes.error as error:
                 collection_errors.append(f"TokenIntegrityLevel\\{error.winerror}: {error.strerror}",)
@@ -146,4 +161,5 @@ def collect_token_context(*, include_privileges: bool = False) -> Token:
         collection_errors=collection_errors,
         privileges=privileges,
         enumeration_error=enumeration_error,
+        elevation_type=elevation_type,
     )

@@ -47,6 +47,7 @@ class Token:
     collection_errors: tuple[str, ...] = ()
     privileges: tuple[TokenPrivilege, ...] | None = None
     enumeration_error: str | None = None
+    elevation_type: str | None = None
 
 @dataclass(frozen=True)
 class Process:

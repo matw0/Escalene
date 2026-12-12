@@ -201,7 +201,8 @@ def render_text(scan: ScanResult, args: argparse.Namespace, stream: TextIO) -> N
     if show_token:
         line(f"\nAccount: {token.account_name}")
         line(f"Elevated: {token.is_elevated}")
-        line(f"Integrity: {token.integrity_level}")
+        line(f"Elevation type: {token.elevation_type or 'Unavailable'}")
+        line(f"Integrity: {token.integrity_level or 'Unavailable'}")
         line(f"Collection errors: {len(token.collection_errors)}\n")
 
         if verbose_token:
