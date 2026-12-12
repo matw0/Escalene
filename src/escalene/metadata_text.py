@@ -40,14 +40,14 @@ def print_task_groups(tasks: tuple[ScheduledTask, ...], verbose: bool, stream: T
 
 
 def print_startup_entries(entries: tuple[StartupEntry, ...], verbose: bool, stream: TextIO) -> None:
-    if not entries:
-        return
-    print("  Key | View | Value type | Name | Command" if verbose else "  Source | Name | Command",
-          file=stream)
-    for entry in entries:
+    for index, entry in enumerate(entries, start=1):
+        if index > 1:
+            print(file=stream)
+        source = f"{entry.hive}\\{PureWindowsPath(entry.key).name}"
+        print(f"  [{index}] {entry.name} ({source})", file=stream)
         if verbose:
             hive = {"HKCU": "HKEY_CURRENT_USER", "HKLM": "HKEY_LOCAL_MACHINE"}.get(entry.hive, entry.hive)
-            source = f"{hive}\\{entry.key} | {entry.view} | {entry.value_type or 'Unavailable'}"
-        else:
-            source = f"{entry.hive}\\{PureWindowsPath(entry.key).name}"
-        print(f"  {source} | {entry.name} | {entry.command}", file=stream)
+            print(f"    Key     : {hive}\\{entry.key}", file=stream)
+            print(f"    View    : {entry.view}", file=stream)
+            print(f"    Type    : {entry.value_type or 'Unavailable'}", file=stream)
+        print(f"    Command : {entry.command}", file=stream)
