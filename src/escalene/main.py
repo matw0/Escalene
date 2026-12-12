@@ -4,7 +4,7 @@ from escalene.analyzers.windows_services import analyze_services
 from escalene.collectors.windows_processes import collect_processes
 from escalene.collectors.windows_tasks import collect_tasks
 from escalene.collectors.windows_startup import collect_startup
-from escalene.models import EnumerationError, MetadataInventory, Process, ScanResult, StartupEntry
+from escalene.models import EnumerationError, MetadataInventory, Process, ScanResult, StartupEntry, TokenGroup
 from escalene.metadata_text import print_startup_entries, print_task_groups
 import sys
 import threading
@@ -90,11 +90,27 @@ def print_process_errors(processes: tuple[Process, ...], stream: TextIO) -> None
             print(f"  [PID: {process.PID}] {error}", file=stream)
 
 
+def print_token_groups(groups: tuple[TokenGroup, ...] | None, stream: TextIO) -> None:
+    line = partial(print, file=stream)
+    line("Groups:")
+    if groups is None:
+        line("  Group inventory unavailable")
+    elif not groups:
+        line("  No groups present")
+    else:
+        for group in groups:
+            label = group.account_name or group.sid or "Unavailable"
+            if group.account_name and group.sid:
+                label = f"{group.account_name} ({group.sid})"
+            flags = ", ".join(group.flags) or "No known flags"
+            line(f"  {label} [{group.attributes:#010x}] {flags}")
+
+
 def collect_scan(args: argparse.Namespace) -> ScanResult:
     token = None
     run_services = args.target in ("all", "services")
     run_processes = args.target in ("all", "processes")
-    verbose_token = args.target == "token" and args.verbose
+    detailed_token = args.target == "token" and (args.verbose or getattr(args, "format", "text") == "json")
     services = ()
     processes = ()
     tasks = None
@@ -116,8 +132,8 @@ def collect_scan(args: argparse.Namespace) -> ScanResult:
         message = "Collecting all local inventories"
 
     with spinner(message):
-        if verbose_token:
-            token = collect_token_context(include_privileges=True)
+        if detailed_token:
+            token = collect_token_context(include_privileges=args.verbose, include_groups=True)
         elif args.target in ("token", "services", "all"):
             token = collect_token_context()
 
@@ -211,6 +227,7 @@ def render_text(scan: ScanResult, args: argparse.Namespace, stream: TextIO) -> N
                 admin_status = "Yes" if token.is_local_admin else "No"
             line(f"User SID: {token.user_SID or 'Unavailable'}")
             line(f"Administrators group enabled in effective token: {admin_status}")
+            print_token_groups(token.groups, stream)
             line("Privileges:")
             if token.privileges is None:
                 line("  Privilege inventory unavailable")

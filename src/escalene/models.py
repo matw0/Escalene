@@ -38,6 +38,14 @@ class TokenPrivilege:
 
 
 @dataclass(frozen=True)
+class TokenGroup:
+    sid: str | None
+    account_name: str | None
+    attributes: int
+    flags: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class Token:
     account_name: str
     user_SID: str | None = None
@@ -48,6 +56,7 @@ class Token:
     privileges: tuple[TokenPrivilege, ...] | None = None
     enumeration_error: str | None = None
     elevation_type: str | None = None
+    groups: tuple[TokenGroup, ...] | None = None
 
 @dataclass(frozen=True)
 class Process:

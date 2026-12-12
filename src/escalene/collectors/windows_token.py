@@ -1,7 +1,26 @@
 from win32 import win32api, win32security
 import win32con
+import winerror
 import pywintypes
-from escalene.models import Token, TokenPrivilege
+from escalene.models import Token, TokenGroup, TokenPrivilege
+
+
+# pywin32 can expose the DWORD attributes and masks as signed integers.
+DWORD_MASK = 0xFFFFFFFF
+GROUP_ATTRIBUTE_NAMES = (
+    "SE_GROUP_MANDATORY",
+    "SE_GROUP_ENABLED_BY_DEFAULT",
+    "SE_GROUP_ENABLED",
+    "SE_GROUP_OWNER",
+    "SE_GROUP_USE_FOR_DENY_ONLY",
+    "SE_GROUP_INTEGRITY",
+    "SE_GROUP_INTEGRITY_ENABLED",
+    "SE_GROUP_RESOURCE",
+    "SE_GROUP_LOGON_ID",
+)
+GROUP_ATTRIBUTE_MASKS = tuple(
+    (name, getattr(win32security, name) & DWORD_MASK) for name in GROUP_ATTRIBUTE_NAMES
+)
 
 def Open_Process_Token(func):
     def wrapper():
@@ -83,7 +102,44 @@ def collect_token_privileges(
     return tuple(privileges)
 
 
-def collect_token_context(*, include_privileges: bool = False) -> Token:
+def collect_token_groups(
+    token_handle, collection_errors: list[str]
+) -> tuple[TokenGroup, ...] | None:
+    try:
+        entries = win32security.GetTokenInformation(token_handle, win32security.TokenGroups)
+    except pywintypes.error as error:
+        collection_errors.append(f"TokenGroups: {error.winerror}: {error.strerror}")
+        return None
+
+    groups = []
+    for index, (group_sid, attributes) in enumerate(entries, start=1):
+        sid = account_name = None
+        try:
+            sid = Convert_SID_String_SID(group_sid)
+        except pywintypes.error as error:
+            collection_errors.append(
+                f"TokenGroups entry {index} ConvertSidToStringSid: {error.winerror}: {error.strerror}"
+            )
+
+        try:
+            name, domain, _ = Look_Up_Account_SID(group_sid)
+            account_name = f"{domain}\\{name}" if domain else name
+        except pywintypes.error as error:
+            if error.winerror != winerror.ERROR_NONE_MAPPED:
+                group_label = sid or f"entry {index}"
+                collection_errors.append(
+                    f"TokenGroups LookupAccountSid ({group_label}): {error.winerror}: {error.strerror}"
+                )
+
+        attributes &= DWORD_MASK
+        flags = tuple(name for name, mask in GROUP_ATTRIBUTE_MASKS if (attributes & mask) == mask)
+        groups.append(TokenGroup(sid=sid, account_name=account_name, attributes=attributes, flags=flags))
+    return tuple(groups)
+
+
+def collect_token_context(
+    *, include_privileges: bool = False, include_groups: bool = False
+) -> Token:
     SID_string = None
     account_name = "Unknown"
     user_SID_UP = None
@@ -95,6 +151,7 @@ def collect_token_context(*, include_privileges: bool = False) -> Token:
     enumeration_error = None
     collection_errors = []
     privileges = None
+    groups = None
     
     try:
         try:
@@ -144,6 +201,8 @@ def collect_token_context(*, include_privileges: bool = False) -> Token:
 
             if include_privileges:
                 privileges = collect_token_privileges(token_h, collection_errors)
+            if include_groups:
+                groups = collect_token_groups(token_h, collection_errors)
         
     finally:
             if token_h is not None:
@@ -162,4 +221,5 @@ def collect_token_context(*, include_privileges: bool = False) -> Token:
         privileges=privileges,
         enumeration_error=enumeration_error,
         elevation_type=elevation_type,
+        groups=groups,
     )

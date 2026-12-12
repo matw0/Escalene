@@ -46,6 +46,7 @@ def test_token_context_uses_expected_defaults():
     assert token.user_SID is None
     assert token.is_elevated is None
     assert token.elevation_type is None
+    assert token.groups is None
     assert token.integrity_level is None
     assert token.is_local_admin is None
     assert token.collection_errors == ()
