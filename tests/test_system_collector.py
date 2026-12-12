@@ -8,12 +8,15 @@ import pytest
 
 from escalene.collectors import windows_system
 from escalene.collectors.windows_system import collect_system
-from escalene.models import InstallerPolicy, InstallerPolicyObservation, SystemInfo
+from escalene.models import InstallerPolicy, InstallerPolicyObservation, LsaProtectionObservation, SystemInfo
 
 
 POLICY_KEY = r"SOFTWARE\Policies\Microsoft\Windows\Installer"
 MACHINE_POLICY_SOURCE = fr"HKLM\{POLICY_KEY}"
 USER_POLICY_SOURCE = fr"HKCU\{POLICY_KEY}"
+LSA_KEY = r"SYSTEM\CurrentControlSet\Control\Lsa"
+LSA_SOURCE = fr"HKLM\{LSA_KEY}"
+ABSENT_LSA = LsaProtectionObservation("absent", LSA_SOURCE, diagnostic="Registry key is missing")
 ABSENT_POLICY = InstallerPolicy(
     InstallerPolicyObservation("absent", MACHINE_POLICY_SOURCE, diagnostic="Registry key is missing"),
     InstallerPolicyObservation("absent", USER_POLICY_SOURCE, diagnostic="Registry key is missing"),
@@ -61,7 +64,7 @@ def registry(monkeypatch, dlls):
         return 0
 
     def open_key(hive, path, reserved, access):
-        if path == POLICY_KEY:
+        if path in (POLICY_KEY, LSA_KEY):
             raise FileNotFoundError(path)
         return key
 
@@ -122,11 +125,12 @@ def test_system_uses_native_registry_view_and_machine(
 
     assert result.status == "collected"
     assert result.errors == ()
-    assert result.records == (SystemInfo("Professional", "24H2", 26100, 0, architecture, ABSENT_POLICY),)
+    assert result.records == (SystemInfo("Professional", "24H2", 26100, 0, architecture, ABSENT_POLICY, ABSENT_LSA),)
     assert winreg.OpenKey.call_args_list == [
         call(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", 0, 0x101),
         call(winreg.HKEY_LOCAL_MACHINE, POLICY_KEY, 0, 1),
         call(winreg.HKEY_CURRENT_USER, POLICY_KEY, 0, 1),
+        call(winreg.HKEY_LOCAL_MACHINE, LSA_KEY, 0, 1),
     ]
     assert winreg.QueryValueEx.call_args_list == [
         call(key, "EditionID"), call(key, "DisplayVersion"),
@@ -162,7 +166,7 @@ def test_missing_version_and_denied_revision_preserve_other_values(registry, arc
     result = collect_system()
 
     assert result.status == "partial"
-    assert result.records == (SystemInfo("Professional", None, 19045, None, "x64", ABSENT_POLICY),)
+    assert result.records == (SystemInfo("Professional", None, 19045, None, "x64", ABSENT_POLICY, ABSENT_LSA),)
     assert result.errors == (
         "DisplayVersion: registry value is missing",
         "UBR: RegQueryValueExW failed (Windows error 5)",
@@ -210,7 +214,7 @@ def test_invalid_dword_size_does_not_look_like_confirmed_ubr_zero(registry, arch
     result = collect_system()
 
     assert result.status == "partial"
-    assert result.records == (SystemInfo("Professional", "24H2", 26100, None, "x64", ABSENT_POLICY),)
+    assert result.records == (SystemInfo("Professional", "24H2", 26100, None, "x64", ABSENT_POLICY, ABSENT_LSA),)
     assert result.errors == (f"UBR: invalid REG_DWORD size {size} bytes (expected 4)",)
     key.__exit__.assert_called_once_with(None, None, None)
 
@@ -245,7 +249,7 @@ def test_missing_ubr_is_reported_independently(registry, architecture_api):
     result = collect_system()
 
     assert result.status == "partial"
-    assert result.records == (SystemInfo("Professional", "24H2", 26100, None, "x64", ABSENT_POLICY),)
+    assert result.records == (SystemInfo("Professional", "24H2", 26100, None, "x64", ABSENT_POLICY, ABSENT_LSA),)
     assert result.errors == ("UBR: registry value is missing",)
 
 
@@ -264,7 +268,7 @@ def test_ubr_api_problem_preserves_other_fields_and_closes_key(
     result = collect_system()
 
     assert result.status == "partial"
-    assert result.records == (SystemInfo("Professional", "24H2", 26100, None, "x64", ABSENT_POLICY),)
+    assert result.records == (SystemInfo("Professional", "24H2", 26100, None, "x64", ABSENT_POLICY, ABSENT_LSA),)
     assert result.errors == (
         "UBR: RegQueryValueExW failed (invocation failed)"
         if entry_point_exists else "UBR: RegQueryValueExW is unavailable",
@@ -285,12 +289,13 @@ def test_missing_native_api_makes_only_architecture_unavailable(
 
     result = collect_system()
 
-    assert result.records == ((SystemInfo("Professional", "24H2", 26100, 0, installer_policy=ABSENT_POLICY),) if registry_available else ())
+    record = SystemInfo("Professional", "24H2", 26100, 0, installer_policy=ABSENT_POLICY, lsa_protection=ABSENT_LSA)
+    assert result.records == ((record,) if registry_available else ())
     assert result.status == ("partial" if registry_available else "unavailable")
     assert "Native architecture: IsWow64Process2 is unavailable" in result.errors
     if not registry_available:
-        assert len(result.errors) == 4
-        assert all("Access is denied" in error for error in result.errors[-2:])
+        assert len(result.errors) == 5
+        assert all("Access is denied" in error for error in result.errors[-3:])
         assert "Access is denied" in result.errors[0]
         key.__enter__.assert_not_called()
     win32api.OpenProcess.assert_not_called()
@@ -321,7 +326,7 @@ def test_process_open_failure_keeps_version_fields(registry, architecture_api):
     result = collect_system()
 
     assert result.status == "partial"
-    assert result.records == (SystemInfo("Professional", "24H2", 26100, 0, installer_policy=ABSENT_POLICY),)
+    assert result.records == (SystemInfo("Professional", "24H2", 26100, 0, installer_policy=ABSENT_POLICY, lsa_protection=ABSENT_LSA),)
     assert result.errors == ("Native architecture: OpenProcess failed (Access is denied)",)
     is_wow64_process_2.assert_not_called()
     handle.Close.assert_not_called()
@@ -339,7 +344,7 @@ def test_failed_or_unrecognized_native_result_closes_handle(registry, architectu
     result = collect_system()
 
     assert result.status == "partial"
-    assert result.records == (SystemInfo("Professional", "24H2", 26100, 0, installer_policy=ABSENT_POLICY),)
+    assert result.records == (SystemInfo("Professional", "24H2", 26100, 0, installer_policy=ABSENT_POLICY, lsa_protection=ABSENT_LSA),)
     assert result.errors == (
         "Native architecture: IsWow64Process2 failed (Windows error 5)"
         if api_fails else "Native architecture: unrecognized machine code 0x0000",
@@ -354,7 +359,7 @@ def test_architecture_invocation_error_preserves_version_and_closes_handle(regis
     result = collect_system()
 
     assert result.status == "partial"
-    assert result.records == (SystemInfo("Professional", "24H2", 26100, 0, installer_policy=ABSENT_POLICY),)
+    assert result.records == (SystemInfo("Professional", "24H2", 26100, 0, installer_policy=ABSENT_POLICY, lsa_protection=ABSENT_LSA),)
     assert result.errors == ("Native architecture: IsWow64Process2 failed (invocation failed)",)
     handle.Close.assert_called_once_with()
 
@@ -421,7 +426,7 @@ def test_policy_collects_both_hives_with_query_only_access(registry, installer_r
         InstallerPolicyObservation("enabled", MACHINE_POLICY_SOURCE, 4, 4, 1),
         InstallerPolicyObservation("disabled", USER_POLICY_SOURCE, 4, 4, 0),
     )
-    assert winreg.OpenKey.call_args_list[-2:] == [
+    assert winreg.OpenKey.call_args_list[1:3] == [
         call(winreg.HKEY_LOCAL_MACHINE, POLICY_KEY, 0, winreg.KEY_QUERY_VALUE),
         call(winreg.HKEY_CURRENT_USER, POLICY_KEY, 0, winreg.KEY_QUERY_VALUE),
     ]
@@ -580,10 +585,16 @@ def test_missing_registry_module_preserves_architecture(registry, architecture_a
     assert record.native_architecture == "x64"
     assert record.installer_policy.machine.state == "unavailable"
     assert record.installer_policy.current_user.state == "unavailable"
-    assert len(result.errors) == 3
+    assert record.lsa_protection == LsaProtectionObservation(
+        "unavailable", LSA_SOURCE, diagnostic="The Windows registry API is unavailable",
+    )
+    assert len(result.errors) == 4
+    assert result.errors[-1] == f"RunAsPPL ({LSA_SOURCE}): The Windows registry API is unavailable"
 
 
-def test_missing_policy_query_entry_point_closes_both_keys(installer_registry, architecture_api, dlls):
+def test_missing_registry_query_entry_point_closes_policy_keys(
+    installer_registry, lsa_registry, architecture_api, dlls,
+):
     libraries, _ = dlls
     del libraries["advapi32"].RegQueryValueExW
 
@@ -595,5 +606,203 @@ def test_missing_policy_query_entry_point_closes_both_keys(installer_registry, a
     assert record.installer_policy.machine.state == "unavailable"
     assert record.installer_policy.current_user.state == "unavailable"
     assert all("RegQueryValueExW is unavailable" in error for error in result.errors)
-    for reply in installer_registry:
+    assert record.lsa_protection == LsaProtectionObservation(
+        "unavailable", LSA_SOURCE, diagnostic="RegQueryValueExW is unavailable",
+    )
+    assert result.errors[-1] == f"RunAsPPL ({LSA_SOURCE}): RegQueryValueExW is unavailable"
+    for reply in (*installer_registry, lsa_registry):
         reply.key.__exit__.assert_called_once()
+
+
+@pytest.fixture
+def lsa_registry(registry, dlls):
+    winreg, _, _, _ = registry
+    key = MagicMock()
+    key.__int__.return_value = 26
+    reply = SimpleNamespace(key=key, open_error=None, status=0, kind=winreg.REG_DWORD, data=b"\x00" * 4)
+
+    open_registry_key = winreg.OpenKey.side_effect
+
+    def open_key(hive, path, reserved, access):
+        if path != LSA_KEY:
+            return open_registry_key(hive, path, reserved, access)
+        assert hive is winreg.HKEY_LOCAL_MACHINE and reserved == 0 and access == winreg.KEY_QUERY_VALUE
+        if reply.open_error is not None:
+            raise reply.open_error
+        return key
+
+    libraries, _ = dlls
+    native_query = libraries["advapi32"].RegQueryValueExW
+    query_registry_value = native_query.side_effect
+
+    def query_value(handle, name, reserved, kind, data, size):
+        if handle != int(key):
+            return query_registry_value(handle, name, reserved, kind, data, size)
+        assert name == "RunAsPPL" and reserved is None and len(data) == 4
+        if isinstance(reply.status, OSError):
+            raise reply.status
+        registry_type = ctypes.cast(kind, ctypes.POINTER(wintypes.DWORD)).contents
+        byte_length = ctypes.cast(size, ctypes.POINTER(wintypes.DWORD)).contents
+        assert byte_length.value == 4
+        registry_type.value = reply.kind
+        byte_length.value = len(reply.data)
+        # Set bytes even on error to catch accidental decoding.
+        ctypes.memmove(data, reply.data, min(len(reply.data), len(data)))
+        return reply.status or (234 if len(reply.data) > len(data) else 0)
+
+    winreg.OpenKey.side_effect = open_key
+    native_query.side_effect = query_value
+    return reply
+
+
+@pytest.mark.parametrize(
+    ("value", "expected_state"),
+    [(0, "explicit_zero"), (1, "configured_with_uefi_lock"), (2, "configured_without_uefi_lock")],
+)
+def test_run_as_ppl_collects_configuration_with_query_only_access(lsa_registry, architecture_api, value, expected_state):
+    lsa_registry.data = value.to_bytes(4, "little")
+
+    result = collect_system()
+
+    assert result.status == "collected"
+    assert result.errors == ()
+    assert result.records[0].lsa_protection == LsaProtectionObservation(expected_state, LSA_SOURCE, 4, 4, value)
+    lsa_registry.key.__exit__.assert_called_once_with(None, None, None)
+
+
+@pytest.mark.parametrize("key_missing", [True, False])
+def test_run_as_ppl_distinguishes_missing_key_and_value(lsa_registry, architecture_api, key_missing):
+    if key_missing:
+        lsa_registry.open_error = FileNotFoundError()
+    else:
+        lsa_registry.status = 2
+
+    result = collect_system()
+
+    assert result.status == "collected"
+    assert result.records[0].lsa_protection == (
+        ABSENT_LSA if key_missing else LsaProtectionObservation("absent", LSA_SOURCE, diagnostic="Registry value is missing")
+    )
+    if key_missing:
+        lsa_registry.key.__enter__.assert_not_called()
+    else:
+        lsa_registry.key.__exit__.assert_called_once_with(None, None, None)
+
+
+@pytest.mark.parametrize(
+    ("kind", "data", "value", "diagnostic"),
+    [
+        (4, b"\xff" * 4, 0xFFFFFFFF, "Unexpected REG_DWORD value (expected 0, 1 or 2)"),
+        (1, b"x\x00\x00\x00", None, "Unexpected registry type (expected REG_DWORD)"),
+        (4, b"", None, "Invalid REG_DWORD size (expected 4 bytes)"),
+        (4, b"\x00" * 3, None, "Invalid REG_DWORD size (expected 4 bytes)"),
+    ],
+)
+def test_run_as_ppl_preserves_evidence_for_unexpected_configuration(lsa_registry, architecture_api, kind, data, value, diagnostic):
+    lsa_registry.kind = kind
+    lsa_registry.data = data
+
+    result = collect_system()
+
+    assert result.status == "collected"
+    assert result.errors == ()
+    assert result.records[0].lsa_protection == LsaProtectionObservation(
+        "unexpected", LSA_SOURCE, kind, len(data), value, diagnostic,
+    )
+    lsa_registry.key.__exit__.assert_called_once_with(None, None, None)
+
+
+@pytest.mark.parametrize(
+    ("kind", "diagnostic"),
+    [(4, "Invalid REG_DWORD size (expected 4 bytes)"), (3, "Unexpected registry type (expected REG_DWORD)")],
+)
+def test_run_as_ppl_more_data_keeps_metadata_without_decoding_payload(
+    lsa_registry, architecture_api, monkeypatch, kind, diagnostic,
+):
+    poison = b"\x02\x00\x00\x00"
+    lsa_registry.kind = kind
+    lsa_registry.data = poison + b"overflow"
+
+    class CheckedInt(int):
+        @classmethod
+        def from_bytes(cls, data, byteorder):
+            assert bytes(data) != poison, "the ERROR_MORE_DATA buffer must never be decoded"
+            return int.from_bytes(data, byteorder)
+
+    monkeypatch.setattr(windows_system, "int", CheckedInt, raising=False)
+
+    result = collect_system()
+
+    assert result.status == "collected"
+    assert result.errors == ()
+    assert result.records[0].lsa_protection == LsaProtectionObservation(
+        "unexpected", LSA_SOURCE, kind, len(lsa_registry.data), diagnostic=diagnostic,
+    )
+    lsa_registry.key.__exit__.assert_called_once_with(None, None, None)
+
+
+@pytest.mark.parametrize(
+    ("field", "failure", "diagnostic"),
+    [
+        ("open_error", PermissionError("Access denied"), "Cannot open registry key (Access denied)"),
+        ("status", 5, "RegQueryValueExW failed (Windows error 5)"),
+        ("status", 1018, "RegQueryValueExW failed (Windows error 1018)"),
+        ("status", OSError("Invocation failed"), "Cannot query registry value (Invocation failed)"),
+    ],
+)
+def test_run_as_ppl_query_failure_preserves_os_and_installer(
+    installer_registry, lsa_registry, architecture_api, field, failure, diagnostic,
+):
+    machine, _ = installer_registry
+    machine.data = b"\x01\x00\x00\x00"
+    setattr(lsa_registry, field, failure)
+
+    result = collect_system()
+
+    assert result.status == "partial"
+    record, = result.records
+    assert record == SystemInfo(
+        "Professional", "24H2", 26100, 0, "x64",
+        InstallerPolicy(
+            InstallerPolicyObservation("enabled", MACHINE_POLICY_SOURCE, 4, 4, 1),
+            InstallerPolicyObservation("disabled", USER_POLICY_SOURCE, 4, 4, 0),
+        ),
+        LsaProtectionObservation("unavailable", LSA_SOURCE, diagnostic=diagnostic),
+    )
+    assert result.errors == (f"RunAsPPL ({LSA_SOURCE}): {diagnostic}",)
+    if field == "open_error":
+        lsa_registry.key.__enter__.assert_not_called()
+    else:
+        lsa_registry.key.__exit__.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("data", "status", "expected_state"),
+    [(b"\x00" * 4, 2, "absent"), (b"\x02\x00\x00\x00", 0, "configured_without_uefi_lock"), (b"", 0, "unexpected")],
+)
+def test_run_as_ppl_observation_preserves_record_when_other_sources_fail(
+    registry, lsa_registry, architecture_api, dlls, data, status, expected_state,
+):
+    winreg, _, _, _ = registry
+    open_lsa = winreg.OpenKey.side_effect
+
+    def open_key(hive, path, reserved, access):
+        if path != LSA_KEY:
+            raise PermissionError("Access denied")
+        return open_lsa(hive, path, reserved, access)
+
+    winreg.OpenKey.side_effect = open_key
+    libraries, _ = dlls
+    del libraries["kernel32"].IsWow64Process2
+    lsa_registry.data = data
+    lsa_registry.status = status
+
+    result = collect_system()
+
+    assert result.status == "partial"
+    record, = result.records
+    assert record.lsa_protection.state == expected_state
+    assert record.edition is None and record.native_architecture is None
+    assert record.installer_policy.machine.state == "unavailable"
+    assert record.installer_policy.current_user.state == "unavailable"
+    assert len(result.errors) == 4

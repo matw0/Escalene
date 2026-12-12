@@ -2,12 +2,26 @@ import ctypes
 from collections.abc import Callable
 from ctypes import wintypes
 
-from escalene.models import InstallerPolicy, InstallerPolicyObservation, MetadataInventory, SystemInfo
+from escalene.models import (
+    InstallerPolicy,
+    InstallerPolicyObservation,
+    LsaProtectionObservation,
+    LsaProtectionState,
+    MetadataInventory,
+    SystemInfo,
+)
 
 
 CURRENT_VERSION_KEY = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
 INSTALLER_POLICY_KEY = r"SOFTWARE\Policies\Microsoft\Windows\Installer"
 INSTALLER_POLICY_NAME = "AlwaysInstallElevated"
+LSA_KEY = r"SYSTEM\CurrentControlSet\Control\Lsa"
+LSA_VALUE_NAME = "RunAsPPL"
+LSA_CONFIGURATION_STATES: dict[int, LsaProtectionState] = {
+    0: "explicit_zero",
+    1: "configured_with_uefi_lock",
+    2: "configured_without_uefi_lock",
+}
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 MAX_DWORD = 0xFFFFFFFF
 DWORD_BYTES = 4
@@ -204,6 +218,48 @@ def _read_installer_policy(errors: list[str]) -> InstallerPolicy:
     return policy
 
 
+def _read_lsa_protection() -> LsaProtectionObservation:
+    source = fr"HKLM\{LSA_KEY}"
+    try:
+        import winreg
+    except ImportError:
+        return LsaProtectionObservation("unavailable", source, diagnostic="The Windows registry API is unavailable")
+
+    # HKLM\SYSTEM is shared across WOW64 registry views.
+    try:
+        key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, LSA_KEY, 0, winreg.KEY_QUERY_VALUE)
+    except FileNotFoundError:
+        return LsaProtectionObservation("absent", source, diagnostic="Registry key is missing")
+    except OSError as error:
+        return LsaProtectionObservation("unavailable", source, diagnostic=f"Cannot open registry key ({error})")
+
+    try:
+        with key:
+            query = _registry_query()
+            status, kind, size, value = _query_registry_dword(query, key, LSA_VALUE_NAME, winreg.REG_DWORD)
+    except AttributeError:
+        return LsaProtectionObservation("unavailable", source, diagnostic="RegQueryValueExW is unavailable")
+    except OSError as error:
+        return LsaProtectionObservation("unavailable", source, diagnostic=f"Cannot query registry value ({error})")
+
+    if status == ERROR_FILE_NOT_FOUND:
+        return LsaProtectionObservation("absent", source, diagnostic="Registry value is missing")
+    if status not in (0, ERROR_MORE_DATA):
+        return LsaProtectionObservation(
+            "unavailable", source, diagnostic=f"RegQueryValueExW failed (Windows error {status})",
+        )
+    if kind != winreg.REG_DWORD:
+        diagnostic = "Unexpected registry type (expected REG_DWORD)"
+    elif value is None:
+        diagnostic = f"Invalid REG_DWORD size (expected {DWORD_BYTES} bytes)"
+    else:
+        state = LSA_CONFIGURATION_STATES.get(value)
+        if state is not None:
+            return LsaProtectionObservation(state, source, kind, size, value)
+        diagnostic = "Unexpected REG_DWORD value (expected 0, 1 or 2)"
+    return LsaProtectionObservation("unexpected", source, kind, size, value, diagnostic)
+
+
 def _read_native_architecture(errors: list[str]) -> str | None:
     try:
         import pywintypes
@@ -262,9 +318,12 @@ def collect_system() -> MetadataInventory[SystemInfo]:
     edition, display_version, build_number, revision = _read_version(errors)
     architecture = _read_native_architecture(errors)
     policy = _read_installer_policy(errors)
+    lsa_protection = _read_lsa_protection()
+    if lsa_protection.state == "unavailable":
+        errors.append(f"{LSA_VALUE_NAME} ({lsa_protection.source}): {lsa_protection.diagnostic}")
     has_os_info = any(value is not None for value in (edition, display_version, build_number, revision, architecture))
     has_policy_info = policy.machine.state != "unavailable" or policy.current_user.state != "unavailable"
-    if not (has_os_info or has_policy_info):
+    if not (has_os_info or has_policy_info or lsa_protection.state != "unavailable"):
         return MetadataInventory(errors=tuple(errors))
     record = SystemInfo(
         edition=edition,
@@ -273,5 +332,6 @@ def collect_system() -> MetadataInventory[SystemInfo]:
         update_build_revision=revision,
         native_architecture=architecture,
         installer_policy=policy,
+        lsa_protection=lsa_protection,
     )
     return MetadataInventory((record,), tuple(errors))
