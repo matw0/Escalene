@@ -1,3 +1,4 @@
+import json
 import runpy
 import sys
 from argparse import Namespace
@@ -17,6 +18,13 @@ PROCESS_PATH = r"C:\Windows\example.exe"
 @pytest.fixture
 def collectors(monkeypatch):
     results = {
+        "collect_tasks": (
+            "windows_tasks", models.MetadataInventory((models.ScheduledTask(r"\Folder\Daily", "ready", True),))
+        ),
+        "collect_startup": (
+            "windows_startup",
+            models.MetadataInventory((models.StartupEntry("HKCU", "Run", "shared", "App", "%TEMP%/App"),))
+        ),
         "collect_token_context": (
             "windows_token",
             models.Token(account_name="ExampleUser", collection_errors=("Token error",)),
@@ -87,7 +95,7 @@ def test_console_entry_point_dispatches_verbose_all(collectors, monkeypatch):
 
     module["cli"]()
 
-    main.assert_called_once_with(Namespace(target="all", verbose=True))
+    main.assert_called_once_with(Namespace(target="all", verbose=True, format="text", output=None))
 
 
 def test_console_entry_point_without_arguments_shows_help(collectors, monkeypatch, capsys):
@@ -458,7 +466,10 @@ def token_api(collectors, monkeypatch):
     yield security, constants, token_info
 
     security.OpenProcessToken.assert_called_once_with(process, constants.TOKEN_QUERY)
-    win32.win32api.CloseHandle.assert_called_once_with(token)
+    if security.OpenProcessToken.side_effect is None:
+        win32.win32api.CloseHandle.assert_called_once_with(token)
+    else:
+        win32.win32api.CloseHandle.assert_not_called()
 
 
 def test_verbose_token_reports_current_privilege_states(
@@ -539,3 +550,212 @@ def test_token_collector_skips_privilege_query_by_default(collectors, token_api)
         call.args[1] for call in security.GetTokenInformation.call_args_list
     ]
     security.LookupPrivilegeName.assert_not_called()
+
+
+@pytest.mark.parametrize("target", ["all", "services", "token", "processes", "tasks", "startup"])
+def test_json_report_contains_requested_inventories(collectors, monkeypatch, capsys, target):
+    run_cli(monkeypatch, "--target", target, "--format", "json")
+    report = json.loads(capsys.readouterr().out)
+    assert report["target"] == target
+    assert report["schema_version"] == 1
+    inventories = report["inventories"]
+    for name in ("token", "services", "processes", "tasks", "startup"):
+        requested = target in ("all", name) or (target == "services" and name == "token")
+        assert inventories[name]["status"] == ("collected" if requested else "not_requested")
+        assert bool(inventories[name]["records"]) == requested
+        assert inventories[name]["error"] is None
+    if target in ("all", "services"):
+        assert inventories["services"]["records"][0]["collection_errors"] == ["Service error"]
+        assert report["findings"][0]["target"] == "ExampleService"
+    if target in ("all", "processes"):
+        assert inventories["processes"]["records"][0]["exec_path"] == PROCESS_PATH
+    if target in ("all", "tasks"):
+        assert inventories["tasks"]["records"] == [{"path": r"\Folder\Daily", "state": "ready", "enabled": True}]
+    if target in ("all", "startup"):
+        assert inventories["startup"]["records"][0]["command"] == "%TEMP%/App"
+    if target in ("tasks", "startup"):
+        for name, collector in collectors.items():
+            assert collector.call_count == int(name == f"collect_{target}")
+
+
+@pytest.mark.parametrize("target, expected", [("tasks", "Daily"), ("startup", "%TEMP%/App")])
+def test_metadata_target_displays_records(collectors, monkeypatch, capsys, target, expected):
+    run_cli(monkeypatch, "--target", target)
+    assert expected in capsys.readouterr().out
+
+
+def test_combined_text_groups_metadata_under_its_heading(collectors, monkeypatch, capsys):
+    run_cli(monkeypatch, "--target", "all", "-V")
+    text = capsys.readouterr().out
+    task_heading = text.index("Scheduled tasks (collected)")
+    startup_heading = text.index("Startup entries (collected)")
+    assert task_heading < text.index(r"\Folder") < text.index("Daily") < startup_heading < text.index("%TEMP%/App")
+
+    run_cli(monkeypatch, "--target", "all")
+    text = capsys.readouterr().out
+    assert "Daily" not in text and "%TEMP%/App" not in text
+
+
+def test_task_groups_and_windows_subtree(collectors, monkeypatch, capsys):
+    records = tuple(models.ScheduledTask(path, state, enabled) for path, state, enabled in [
+        (r"\Vendor\Small", "ready", True),
+        (r"\Microsoft\WindowsBackup\Visible", "disabled", False),
+        (r"\AtRoot", "running", True),
+        (r"\microsoft\WINDOWS\Nested\Inside", "queued", True),
+        (r"\Vendor\Longer task name", "running", False),
+        (r"\Microsoft\Windows\Direct", "disabled", False),
+    ])
+    collectors["collect_tasks"].return_value = models.MetadataInventory(records)
+    run_cli(monkeypatch, "--target", "tasks")
+    lines = capsys.readouterr().out.splitlines()
+    assert lines.index("  \\") < lines.index(r"  \Microsoft\WindowsBackup") < lines.index(r"  \Vendor")
+    summary, = [line for line in lines if "subtree" in line]
+    assert "2 scheduled tasks" in summary
+    assert all("Inside" not in line and "Direct" not in line for line in lines)
+    header = next(line for line in lines if line.strip().startswith("Name "))
+    for name, state, enabled in [
+        ("AtRoot", "running", "Yes"), ("Visible", "disabled", "No"),
+        ("Longer task name", "running", "No"), ("Small", "ready", "Yes"),
+    ]:
+        row = next(line for line in lines if line.strip().startswith(name))
+        assert row.index(state) == header.index("State")
+        assert row.index(enabled) == header.index("Enabled")
+    assert next(i for i, line in enumerate(lines) if "Longer task name" in line) < next(
+        i for i, line in enumerate(lines) if "Small" in line)
+
+    run_cli(monkeypatch, "--target", "tasks", "-V")
+    output = capsys.readouterr().out
+    assert "subtree" not in output and "Inside" in output and "Direct" in output
+    assert r"\microsoft\WINDOWS\Nested" in output
+
+    run_cli(monkeypatch, "--target", "tasks", "--format", "json")
+    standard = capsys.readouterr().out
+    run_cli(monkeypatch, "--target", "tasks", "-V", "--format", "json")
+    assert capsys.readouterr().out == standard
+    task_rows = json.loads(standard)["inventories"]["tasks"]["records"]
+    assert [row["path"] for row in task_rows] == [task.path for task in records]
+    assert all(list(row) == ["path", "state", "enabled"] for row in task_rows)
+
+
+def test_task_columns_align_wide_and_combining_characters(collectors, monkeypatch, capsys):
+    records = (models.ScheduledTask("\\更新中", "ready", True),
+               models.ScheduledTask("\\Cafe\u0301", "running", False))
+    collectors["collect_tasks"].return_value = models.MetadataInventory(records)
+    run_cli(monkeypatch, "--target", "tasks")
+    lines = capsys.readouterr().out.splitlines()
+    assert "    Name    State    Enabled" in lines
+    assert "    更新中  ready    Yes" in lines
+    assert "    Cafe\u0301    running  No" in lines
+
+
+def test_startup_full_text_metadata_preserves_json_schema(collectors, monkeypatch, capsys):
+    base = r"Software\Microsoft\Windows\CurrentVersion"
+    entries = (models.StartupEntry("HKCU", base + r"\Run", "shared", "Office", "%APP%/Office", "REG_EXPAND_SZ"),
+               models.StartupEntry("HKLM", base + r"\RunOnce", "32-bit", "Setup", "setup.exe", "REG_SZ"))
+    collectors["collect_startup"].return_value = models.MetadataInventory(entries)
+    run_cli(monkeypatch, "--target", "startup")
+    output = capsys.readouterr().out
+    assert r"HKCU\Run | Office | %APP%/Office" in output
+    assert r"HKLM\RunOnce | Setup | setup.exe" in output
+    assert base not in output and "REG_SZ" not in output
+
+    run_cli(monkeypatch, "--target", "startup", "-V")
+    output = capsys.readouterr().out
+    assert rf"HKEY_CURRENT_USER\{base}\Run | shared | REG_EXPAND_SZ | Office | %APP%/Office" in output
+    assert rf"HKEY_LOCAL_MACHINE\{base}\RunOnce | 32-bit | REG_SZ | Setup | setup.exe" in output
+    run_cli(monkeypatch, "--target", "startup", "--format", "json")
+    standard = capsys.readouterr().out
+    run_cli(monkeypatch, "--target", "startup", "-V", "--format", "json")
+    assert capsys.readouterr().out == standard
+    startup_rows = json.loads(standard)["inventories"]["startup"]["records"]
+    assert [row["name"] for row in startup_rows] == ["Office", "Setup"]
+    assert all(list(row) == ["hive", "key", "view", "name", "command"] for row in startup_rows)
+
+
+def test_metadata_partial_failures_preserve_other_results(collectors, monkeypatch, capsys):
+    tasks = collectors["collect_tasks"].return_value.records
+    collectors["collect_tasks"].return_value = models.MetadataInventory(tasks, ("denied folder",))
+    collectors["collect_startup"].return_value = models.MetadataInventory(errors=("denied registry",))
+    run_cli(monkeypatch, "--target", "all", "--format", "json")
+    inventories = json.loads(capsys.readouterr().out)["inventories"]
+    assert inventories["tasks"]["status"] == "partial"
+    assert inventories["tasks"]["records"][0]["path"] == tasks[0].path
+    assert inventories["tasks"]["error"] == "denied folder"
+    assert inventories["startup"] == {"status": "unavailable", "error": "denied registry", "records": []}
+    assert inventories["processes"]["status"] == "collected"
+    run_cli(monkeypatch, "--target", "all")
+    output = capsys.readouterr().out
+    assert "Scheduled tasks (partial): 1" in output and "denied folder" in output
+    assert "Startup entries (unavailable): 0" in output and "denied registry" in output
+    assert "Collection errors:  6" in output
+
+
+def test_json_distinguishes_unavailable_and_empty(collectors, monkeypatch, capsys):
+    collectors["collect_services"].side_effect = models.EnumerationError("service enumeration failed")
+    collectors["collect_processes"].return_value = ()
+    run_cli(monkeypatch, "--target", "all", "--format", "json")
+    inventories = json.loads(capsys.readouterr().out)["inventories"]
+    assert inventories["services"] == {
+        "status": "unavailable", "records": [], "error": "service enumeration failed"
+    }
+    assert inventories["processes"] == {"status": "collected", "records": [], "error": None}
+    assert inventories["token"]["records"][0]["account_name"] == "ExampleUser"
+
+
+@pytest.mark.parametrize("can_open", [False, True])
+def test_json_token_inventory_distinguishes_open_and_query_failure(
+    token_api, monkeypatch, capsys, can_open
+):
+    security, _, token_info = token_api
+    denied = FakeWindowsError(5, "Access is denied")
+    if can_open:
+        token_info[security.TokenUser] = denied
+    else:
+        security.OpenProcessToken.side_effect = denied
+
+    run_cli(monkeypatch, "--target", "all", "--format", "json")
+    inventories = json.loads(capsys.readouterr().out)["inventories"]
+    assert inventories["services"]["status"] == "collected"
+    assert inventories["processes"]["status"] == "collected"
+    token = inventories["token"]
+    if can_open:
+        assert token["status"] == "collected"
+        assert token["error"] is None
+        record, = token["records"]
+        assert record["collection_errors"] == [r"TokenUser\5: Access is denied"]
+        assert record["integrity_level"] == "Medium"
+    else:
+        assert token == {
+            "status": "unavailable", "records": [], "error": r"OpenProcessToken\5: Access is denied",
+        }
+
+
+@pytest.mark.parametrize("report_format", ["text", "json"])
+def test_report_file_matches_stdout(collectors, monkeypatch, capsys, tmp_path, report_format):
+    collectors["collect_token_context"].return_value = models.Token(account_name="Zoë 東京")
+    args = ("--target", "token", "--format", report_format)
+    run_cli(monkeypatch, *args)
+    expected = capsys.readouterr().out
+    path = tmp_path / "previous report"
+    path.write_text("previous report", encoding="utf-8")
+    run_cli(monkeypatch, *args, "--output", str(path))
+    assert capsys.readouterr().out == ""
+    assert path.read_text(encoding="utf-8") == expected
+    if report_format == "json":
+        records = json.loads(expected)["inventories"]["token"]["records"]
+        assert records[0]["account_name"] == "Zoë 東京"
+    else:
+        assert "Zoë 東京" in expected
+
+
+def test_file_write_failure(collectors, monkeypatch, capsys, tmp_path):
+    # Replacing an existing directory must fail even for an elevated account.
+    destination = tmp_path / "directory"
+    destination.mkdir()
+    with pytest.raises(SystemExit) as error:
+        run_cli(monkeypatch, "--target", "token", "--output", str(destination))
+    assert error.value.code != 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert str(destination) in captured.err
+    assert list(tmp_path.iterdir()) == [destination]

@@ -82,6 +82,7 @@ def collect_token_context(*, include_privileges: bool = False) -> Token:
     integrity_level = None
     is_local_admin = None
     token_h = None
+    enumeration_error = None
     collection_errors = []
     privileges = None
     
@@ -89,7 +90,8 @@ def collect_token_context(*, include_privileges: bool = False) -> Token:
         try:
             token_h = Get_Current_Process()
         except pywintypes.error as error:
-            collection_errors.append(f"OpenProcessToken\\{error.winerror}: {error.strerror}",)
+            enumeration_error = f"OpenProcessToken\\{error.winerror}: {error.strerror}"
+            collection_errors.append(enumeration_error)
 
         if token_h is not None:
             try:
@@ -143,4 +145,5 @@ def collect_token_context(*, include_privileges: bool = False) -> Token:
         is_local_admin=is_local_admin,
         collection_errors=collection_errors,
         privileges=privileges,
+        enumeration_error=enumeration_error,
     )

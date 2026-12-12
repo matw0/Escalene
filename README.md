@@ -16,15 +16,49 @@ escalene --target all -V
 python -m escalene.main --target all -V
 ```
 
-## Current status
+## Reports
 
-Escalene currently performs read-only local Windows service enumeration. It
-collects service state, startup type, execution account and binary command line.
-It also checks whether the current effective token can obtain
-`SERVICE_CHANGE_CONFIG` access.
+Escalene inventories the current token, services, running processes, scheduled tasks, and startup registry entries
+using read-only queries. Its service permission check asks Windows whether
+the current token can obtain `SERVICE_CHANGE_CONFIG` access and closes the
+handle without changing the service configuration.
+Use `--target token`, `services`, `processes`, `tasks`, or `startup` to select an inventory.
+Text is the default format. To pipe JSON into PowerShell or save a UTF-8 report:
 
-The project does not currently exploit findings or modify service
-configurations. Permission results still require analysis alongside the current token context and service execution account.
-Eventually the tool will be dependent on user input, including flags, helping to filter for misconfigurations and potential privilege escalation.
+```powershell
+escalene --target all --format json | ConvertFrom-Json
+escalene --target all --format json --output report.json
+escalene --target processes -V --output processes.txt
+escalene --target tasks
+escalene --target startup --format json
+```
 
-Once service collection and analyis is complete and reliable, processes enumeration will be implemented next.
+Schema version 1 contains `schema_version`, `target`, `inventories`, and
+`findings`. Each inventory has a `status` of `collected`, `partial`, `unavailable`, or
+`not_requested`, a `records` array, and an `error` string when enumeration
+failed. A collected inventory may be empty. Individual records include their
+collection errors. Service analysis also collects token context. Use
+`--target token -V` to include the token privilege inventory.
+
+Progress messages go to stderr. With `--output`, the report goes to the
+specified file, replacing it after rendering succeeds. A file-write error
+produces a diagnostic on stderr and a nonzero exit code.
+
+## Scheduled tasks and startup metadata
+
+`tasks` traverses accessible folders in the local Task Scheduler, including
+hidden tasks, and reports each task's path, state, and enabled flag.
+`startup` lists string values from the current user and local machine
+`Software\Microsoft\Windows\CurrentVersion\Run` and `RunOnce` keys. Each record
+includes the hive, key, registry view, value name, and command as stored.
+Environment variables in commands are preserved. On 64-bit Windows, the
+collector reads both machine views and reads the shared user keys once.
+
+Both inventories are included in `--target all`. The task text report groups
+tasks by folder and summarizes the `\Microsoft\Windows` subtree with a count.
+Use `--target tasks -V` to expand it. Startup text lists a short source such as
+`HKCU\Run`, the value name, and its command. Use `--target startup -V` to
+include the full key, registry view, and value type. Combined text shows both
+inventories in detail with `--target all -V`. Inaccessible folders or keys produce diagnostics. A `partial`
+inventory preserves results from accessible sources. Missing startup keys
+count as empty sources.
