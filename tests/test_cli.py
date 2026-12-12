@@ -648,28 +648,48 @@ def test_task_columns_align_wide_and_combining_characters(collectors, monkeypatc
     assert "    Cafe\u0301    running  No" in lines
 
 
-def test_startup_full_text_metadata_preserves_json_schema(collectors, monkeypatch, capsys):
+def test_startup_text_blocks_preserve_json_schema(collectors, monkeypatch, capsys):
     base = r"Software\Microsoft\Windows\CurrentVersion"
-    entries = (models.StartupEntry("HKCU", base + r"\Run", "shared", "Office", "%APP%/Office", "REG_EXPAND_SZ"),
-               models.StartupEntry("HKLM", base + r"\RunOnce", "32-bit", "Setup", "setup.exe", "REG_SZ"))
+    command = r'"%APP%\Office Suite\office.exe" --label "A | B"'
+    entries = (
+        models.StartupEntry("HKCU", base + r"\Run", "shared", "Office", command, "REG_EXPAND_SZ"),
+        models.StartupEntry("HKLM", base + r"\RunOnce", "32-bit", "Installer", "setup.exe"),
+    )
     collectors["collect_startup"].return_value = models.MetadataInventory(entries)
-    run_cli(monkeypatch, "--target", "startup")
-    output = capsys.readouterr().out
-    assert r"HKCU\Run | Office | %APP%/Office" in output
-    assert r"HKLM\RunOnce | Setup | setup.exe" in output
-    assert base not in output and "REG_SZ" not in output
+    run_cli(monkeypatch, "-T", "startup")
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[lines.index("Startup entries (collected): 2") + 1:] == [
+        r"  [1] Office (HKCU\Run)",
+        f"    Command : {command}",
+        "",
+        r"  [2] Installer (HKLM\RunOnce)",
+        "    Command : setup.exe",
+    ]
 
-    run_cli(monkeypatch, "--target", "startup", "-V")
-    output = capsys.readouterr().out
-    assert rf"HKEY_CURRENT_USER\{base}\Run | shared | REG_EXPAND_SZ | Office | %APP%/Office" in output
-    assert rf"HKEY_LOCAL_MACHINE\{base}\RunOnce | 32-bit | REG_SZ | Setup | setup.exe" in output
-    run_cli(monkeypatch, "--target", "startup", "--format", "json")
+    run_cli(monkeypatch, "-T", "startup", "-V")
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[lines.index("Startup entries (collected): 2") + 1:] == [
+        r"  [1] Office (HKCU\Run)",
+        rf"    Key     : HKEY_CURRENT_USER\{base}\Run",
+        "    View    : shared",
+        "    Type    : REG_EXPAND_SZ",
+        f"    Command : {command}",
+        "",
+        r"  [2] Installer (HKLM\RunOnce)",
+        rf"    Key     : HKEY_LOCAL_MACHINE\{base}\RunOnce",
+        "    View    : 32-bit",
+        "    Type    : Unavailable",
+        "    Command : setup.exe",
+    ]
+
+    run_cli(monkeypatch, "-T", "startup", "--format", "json")
     standard = capsys.readouterr().out
-    run_cli(monkeypatch, "--target", "startup", "-V", "--format", "json")
+    run_cli(monkeypatch, "-T", "startup", "-V", "--format", "json")
     assert capsys.readouterr().out == standard
     startup_rows = json.loads(standard)["inventories"]["startup"]["records"]
-    assert [row["name"] for row in startup_rows] == ["Office", "Setup"]
-    assert all(list(row) == ["hive", "key", "view", "name", "command"] for row in startup_rows)
+    fields = ["hive", "key", "view", "name", "command"]
+    assert startup_rows == [{field: getattr(entry, field) for field in fields} for entry in entries]
+    assert all(list(row) == fields for row in startup_rows)
 
 
 def test_metadata_partial_failures_preserve_other_results(collectors, monkeypatch, capsys):
