@@ -1,12 +1,13 @@
 import ctypes
 from collections.abc import Callable
 from ctypes import wintypes
-from dataclasses import astuple
 
-from escalene.models import MetadataInventory, SystemInfo
+from escalene.models import InstallerPolicy, InstallerPolicyObservation, MetadataInventory, SystemInfo
 
 
 CURRENT_VERSION_KEY = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+INSTALLER_POLICY_KEY = r"SOFTWARE\Policies\Microsoft\Windows\Installer"
+INSTALLER_POLICY_NAME = "AlwaysInstallElevated"
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 MAX_DWORD = 0xFFFFFFFF
 DWORD_BYTES = 4
@@ -61,11 +62,37 @@ def _parse_build(value: object) -> int | None:
     return None
 
 
+def _registry_query():
+    query = ctypes.WinDLL("advapi32").RegQueryValueExW
+    dword_pointer = ctypes.POINTER(wintypes.DWORD)
+    query.argtypes = (
+        wintypes.HKEY, wintypes.LPCWSTR, dword_pointer, dword_pointer,
+        ctypes.POINTER(wintypes.BYTE), dword_pointer,
+    )
+    query.restype = wintypes.LONG
+    return query
+
+
+def _query_registry_dword(query, key, name: str, reg_dword: int) -> tuple[int, int | None, int | None, int | None]:
+    # winreg converts a zero-byte REG_DWORD to 0. Check the raw byte count
+    # from the same call before decoding a value.
+    kind = wintypes.DWORD()
+    size = wintypes.DWORD(DWORD_BYTES)
+    data = (wintypes.BYTE * DWORD_BYTES)()
+    status = query(int(key), name, None, ctypes.byref(kind), data, ctypes.byref(size))
+    if status not in (0, ERROR_MORE_DATA):
+        return status, None, None, None
+
+    # ERROR_MORE_DATA supplies the required size, but the data buffer is undefined.
+    value = None
+    if status == 0 and kind.value == reg_dword and size.value == DWORD_BYTES:
+        value = int.from_bytes(data, "little")
+    return status, kind.value, size.value, value
+
+
 def _read_revision(key, reg_dword: int, errors: list[str]) -> int | None:
-    # winreg converts a zero-byte REG_DWORD to 0, so use the byte count from
-    # the same registry read that supplies the value.
     try:
-        query = ctypes.WinDLL("advapi32").RegQueryValueExW
+        query = _registry_query()
     except AttributeError:
         errors.append("UBR: RegQueryValueExW is unavailable")
         return None
@@ -73,17 +100,8 @@ def _read_revision(key, reg_dword: int, errors: list[str]) -> int | None:
         errors.append(f"UBR: cannot load RegQueryValueExW ({error})")
         return None
 
-    dword_pointer = ctypes.POINTER(wintypes.DWORD)
-    query.argtypes = (
-        wintypes.HKEY, wintypes.LPCWSTR, dword_pointer, dword_pointer,
-        ctypes.POINTER(wintypes.BYTE), dword_pointer,
-    )
-    query.restype = wintypes.LONG
-    kind = wintypes.DWORD()
-    size = wintypes.DWORD(DWORD_BYTES)
-    data = (wintypes.BYTE * DWORD_BYTES)()
     try:
-        status = query(int(key), "UBR", None, ctypes.byref(kind), data, ctypes.byref(size))
+        status, kind, size, value = _query_registry_dword(query, key, "UBR", reg_dword)
     except OSError as error:
         errors.append(f"UBR: RegQueryValueExW failed ({error})")
         return None
@@ -92,13 +110,11 @@ def _read_revision(key, reg_dword: int, errors: list[str]) -> int | None:
         errors.append("UBR: registry value is missing")
     elif status not in (0, ERROR_MORE_DATA):
         errors.append(f"UBR: RegQueryValueExW failed (Windows error {status})")
-    elif kind.value != reg_dword:
-        errors.append(f"UBR: unexpected registry type {kind.value} (expected {reg_dword})")
-    elif status == ERROR_MORE_DATA or size.value != DWORD_BYTES:
-        errors.append(f"UBR: invalid REG_DWORD size {size.value} bytes (expected {DWORD_BYTES})")
-    else:
-        return int.from_bytes(data, "little")
-    return None
+    elif kind != reg_dword:
+        errors.append(f"UBR: unexpected registry type {kind} (expected {reg_dword})")
+    elif value is None:
+        errors.append(f"UBR: invalid REG_DWORD size {size} bytes (expected {DWORD_BYTES})")
+    return value
 
 
 def _read_version(errors: list[str]) -> tuple[str | None, str | None, int | None, int | None]:
@@ -128,6 +144,64 @@ def _read_version(errors: list[str]) -> tuple[str | None, str | None, int | None
             ),
             _read_revision(key, winreg.REG_DWORD, errors),
         )
+
+
+def _read_policy_observation(winreg, hive, source: str) -> InstallerPolicyObservation:
+    # Both policy paths are shared across WOW64 registry views.
+    try:
+        key = winreg.OpenKey(hive, INSTALLER_POLICY_KEY, 0, winreg.KEY_QUERY_VALUE)
+    except FileNotFoundError:
+        return InstallerPolicyObservation("absent", source, diagnostic="Registry key is missing")
+    except OSError as error:
+        return InstallerPolicyObservation("unavailable", source, diagnostic=f"Cannot open registry key ({error})")
+
+    try:
+        with key:
+            query = _registry_query()
+            status, kind, size, value = _query_registry_dword(query, key, INSTALLER_POLICY_NAME, winreg.REG_DWORD)
+    except AttributeError:
+        return InstallerPolicyObservation("unavailable", source, diagnostic="RegQueryValueExW is unavailable")
+    except OSError as error:
+        return InstallerPolicyObservation("unavailable", source, diagnostic=f"Cannot query registry value ({error})")
+
+    if status == ERROR_FILE_NOT_FOUND:
+        return InstallerPolicyObservation("absent", source, diagnostic="Registry value is missing")
+    if status not in (0, ERROR_MORE_DATA):
+        return InstallerPolicyObservation(
+            "unavailable", source, diagnostic=f"RegQueryValueExW failed (Windows error {status})",
+        )
+    if kind != winreg.REG_DWORD:
+        diagnostic = "Unexpected registry type (expected REG_DWORD)"
+    elif value is None:
+        diagnostic = f"Invalid REG_DWORD size (expected {DWORD_BYTES} bytes)"
+    elif value not in (0, 1):
+        diagnostic = "Unexpected REG_DWORD value (expected 0 or 1)"
+    else:
+        return InstallerPolicyObservation("enabled" if value == 1 else "disabled", source, kind, size, value)
+    return InstallerPolicyObservation("unexpected", source, kind, size, value, diagnostic)
+
+
+def _read_installer_policy(errors: list[str]) -> InstallerPolicy:
+    machine_source = fr"HKLM\{INSTALLER_POLICY_KEY}"
+    user_source = fr"HKCU\{INSTALLER_POLICY_KEY}"
+    try:
+        import winreg
+    except ImportError:
+        diagnostic = "The Windows registry API is unavailable"
+        policy = InstallerPolicy(
+            InstallerPolicyObservation("unavailable", machine_source, diagnostic=diagnostic),
+            InstallerPolicyObservation("unavailable", user_source, diagnostic=diagnostic),
+        )
+    else:
+        policy = InstallerPolicy(
+            _read_policy_observation(winreg, winreg.HKEY_LOCAL_MACHINE, machine_source),
+            _read_policy_observation(winreg, winreg.HKEY_CURRENT_USER, user_source),
+        )
+
+    for observation in (policy.machine, policy.current_user):
+        if observation.state == "unavailable":
+            errors.append(f"{INSTALLER_POLICY_NAME} ({observation.source}): {observation.diagnostic}")
+    return policy
 
 
 def _read_native_architecture(errors: list[str]) -> str | None:
@@ -186,12 +260,18 @@ def _read_native_architecture(errors: list[str]) -> str | None:
 def collect_system() -> MetadataInventory[SystemInfo]:
     errors: list[str] = []
     edition, display_version, build_number, revision = _read_version(errors)
+    architecture = _read_native_architecture(errors)
+    policy = _read_installer_policy(errors)
+    has_os_info = any(value is not None for value in (edition, display_version, build_number, revision, architecture))
+    has_policy_info = policy.machine.state != "unavailable" or policy.current_user.state != "unavailable"
+    if not (has_os_info or has_policy_info):
+        return MetadataInventory(errors=tuple(errors))
     record = SystemInfo(
         edition=edition,
         display_version=display_version,
         build_number=build_number,
         update_build_revision=revision,
-        native_architecture=_read_native_architecture(errors),
+        native_architecture=architecture,
+        installer_policy=policy,
     )
-    records = (record,) if any(value is not None for value in astuple(record)) else ()
-    return MetadataInventory(records, tuple(errors))
+    return MetadataInventory((record,), tuple(errors))

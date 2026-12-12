@@ -83,6 +83,19 @@ the available fields and uses `null` for missing fields. A reported UBR of `0`
 is a valid value. If every field is unavailable, the inventory has an
 `unavailable` status and an empty `records` array.
 
+The Windows Installer policy section reports the machine and current user's
+`AlwaysInstallElevated` configuration independently. It only queries the two
+Installer policy keys and runs without elevation. `Enabled` and `Disabled`
+represent four-byte DWORD values of 1 and 0. `Absent` means the key or value is
+missing. `Unexpected` indicates a different type, length, or value. `Unavailable`
+indicates a query failure, such as access denial.
+
+Verbose text and the schema v1 `installer_policy` object show the source and
+available evidence for each scope. The report includes numeric values for
+well-formed DWORDs and exposes type and byte length for other data. The user
+scope is the account running Escalene, and each scope is read separately.
+The report describes registry configuration only.
+
 Older Windows releases may lack `DisplayVersion` or the `IsWow64Process2`
 architecture query. Escalene uses the native architecture reported by Windows
 and marks the field unavailable when the query cannot confirm it.
