@@ -54,8 +54,11 @@ includes the hive, key, registry view, value name, and command as stored.
 Environment variables in commands are preserved. On 64-bit Windows, the
 collector reads both machine views and reads the shared user keys once.
 
-Both inventories are included in `--target all`. A targeted text report shows
-individual entries. Use `--target all -V` to include those entries in combined
-text output. Inaccessible folders or keys produce diagnostics. A `partial`
+Both inventories are included in `--target all`. The task text report groups
+tasks by folder and summarizes the `\Microsoft\Windows` subtree with a count.
+Use `--target tasks -V` to expand it. Startup text lists a short source such as
+`HKCU\Run`, the value name, and its command. Use `--target startup -V` to
+include the full key, registry view, and value type. Combined text shows both
+inventories in detail with `--target all -V`. Inaccessible folders or keys produce diagnostics. A `partial`
 inventory preserves results from accessible sources. Missing startup keys
 count as empty sources.

@@ -112,9 +112,9 @@ def test_registry_reads_distinct_views_and_closes_keys_on_error(registry):
         for hive, view in ((1, 0), (2, 256), (2, 512)) for path in RUN_KEYS
     ]
     assert result.records == (
-        StartupEntry("HKCU", RUN_KEYS[0], "shared", "User App", r"%APPDATA%\App.exe"),
-        StartupEntry("HKLM", RUN_KEYS[0], "64-bit", "App", "native"),
-        StartupEntry("HKLM", RUN_KEYS[0], "32-bit", "App", "other"),
+        StartupEntry("HKCU", RUN_KEYS[0], "shared", "User App", r"%APPDATA%\App.exe", "REG_EXPAND_SZ"),
+        StartupEntry("HKLM", RUN_KEYS[0], "64-bit", "App", "native", "REG_SZ"),
+        StartupEntry("HKLM", RUN_KEYS[0], "32-bit", "App", "other", "REG_SZ"),
     )
     assert result.status == "partial"
     assert len(result.errors) == 2

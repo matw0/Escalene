@@ -4,7 +4,8 @@ from escalene.analyzers.windows_services import analyze_services
 from escalene.collectors.windows_processes import collect_processes
 from escalene.collectors.windows_tasks import collect_tasks
 from escalene.collectors.windows_startup import collect_startup
-from escalene.models import EnumerationError, MetadataInventory, Process, ScanResult
+from escalene.models import EnumerationError, MetadataInventory, Process, ScanResult, StartupEntry
+from escalene.metadata_text import print_startup_entries, print_task_groups
 import sys
 import threading
 from contextlib import contextmanager
@@ -165,13 +166,11 @@ def render_text(scan: ScanResult, args: argparse.Namespace, stream: TextIO) -> N
     if scan.tasks is not None:
         metadata_heading("Scheduled tasks", scan.tasks)
         if args.verbose or args.target == "tasks":
-            for task in scan.tasks.records:
-                line(f"  {task.path} | {task.state} | enabled={task.enabled}")
+            print_task_groups(scan.tasks.records, args.verbose, stream)
     if scan.startup is not None:
         metadata_heading("Startup entries", scan.startup)
         if args.verbose or args.target == "startup":
-            for entry in scan.startup.records:
-                line(f"  {entry.hive}\\{entry.key} ({entry.view}) | {entry.name} | {entry.command}")
+            print_startup_entries(scan.startup.records, args.verbose, stream)
     process_summary = f"Processes collected: {len(processes)}"
     if process_enumeration_error is not None:
         process_summary = f"Process inventory unavailable: {process_enumeration_error}"
@@ -308,7 +307,7 @@ def render_json(scan: ScanResult, target: str, stream: TextIO) -> None:
             "processes": inventory(scan.processes, target in ("all", "processes"),
                                    scan.process_enumeration_error),
             "tasks": metadata_inventory(scan.tasks),
-            "startup": metadata_inventory(scan.startup),
+            "startup": metadata_inventory(scan.startup, startup_json_record),
         },
         "findings": [asdict(finding) for finding in scan.findings],
     }
@@ -316,10 +315,16 @@ def render_json(scan: ScanResult, target: str, stream: TextIO) -> None:
     stream.write("\n")
 
 
-def metadata_inventory(result: MetadataInventory | None) -> dict:
+def startup_json_record(entry: StartupEntry) -> dict:
+    # Keep the published schema and field order independent of text-only metadata.
+    return {"hive": entry.hive, "key": entry.key, "view": entry.view,
+            "name": entry.name, "command": entry.command}
+
+
+def metadata_inventory(result: MetadataInventory | None, serialize=asdict) -> dict:
     if result is None:
         return inventory((), False)
-    return {"status": result.status, "records": [asdict(record) for record in result.records],
+    return {"status": result.status, "records": [serialize(record) for record in result.records],
             "error": "\n".join(result.errors) or None}
 
 
@@ -365,7 +370,7 @@ def cli() -> None:
         "-V",
         "--verbose",
         action="store_true",
-        help="Show detailed collection errors",
+        help="Show detailed inventory records and collection errors",
     )
     parser.add_argument(
         "-T",

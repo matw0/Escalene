@@ -578,7 +578,7 @@ def test_json_report_contains_requested_inventories(collectors, monkeypatch, cap
             assert collector.call_count == int(name == f"collect_{target}")
 
 
-@pytest.mark.parametrize("target, expected", [("tasks", r"\Folder\Daily"), ("startup", "%TEMP%/App")])
+@pytest.mark.parametrize("target, expected", [("tasks", "Daily"), ("startup", "%TEMP%/App")])
 def test_metadata_target_displays_records(collectors, monkeypatch, capsys, target, expected):
     run_cli(monkeypatch, "--target", target)
     assert expected in capsys.readouterr().out
@@ -589,11 +589,87 @@ def test_combined_text_groups_metadata_under_its_heading(collectors, monkeypatch
     text = capsys.readouterr().out
     task_heading = text.index("Scheduled tasks (collected)")
     startup_heading = text.index("Startup entries (collected)")
-    assert task_heading < text.index(r"\Folder\Daily") < startup_heading < text.index("%TEMP%/App")
+    assert task_heading < text.index(r"\Folder") < text.index("Daily") < startup_heading < text.index("%TEMP%/App")
 
     run_cli(monkeypatch, "--target", "all")
     text = capsys.readouterr().out
-    assert r"\Folder\Daily" not in text and "%TEMP%/App" not in text
+    assert "Daily" not in text and "%TEMP%/App" not in text
+
+
+def test_task_groups_and_windows_subtree(collectors, monkeypatch, capsys):
+    records = tuple(models.ScheduledTask(path, state, enabled) for path, state, enabled in [
+        (r"\Vendor\Small", "ready", True),
+        (r"\Microsoft\WindowsBackup\Visible", "disabled", False),
+        (r"\AtRoot", "running", True),
+        (r"\microsoft\WINDOWS\Nested\Inside", "queued", True),
+        (r"\Vendor\Longer task name", "running", False),
+        (r"\Microsoft\Windows\Direct", "disabled", False),
+    ])
+    collectors["collect_tasks"].return_value = models.MetadataInventory(records)
+    run_cli(monkeypatch, "--target", "tasks")
+    lines = capsys.readouterr().out.splitlines()
+    assert lines.index("  \\") < lines.index(r"  \Microsoft\WindowsBackup") < lines.index(r"  \Vendor")
+    summary, = [line for line in lines if "subtree" in line]
+    assert "2 scheduled tasks" in summary
+    assert all("Inside" not in line and "Direct" not in line for line in lines)
+    header = next(line for line in lines if line.strip().startswith("Name "))
+    for name, state, enabled in [
+        ("AtRoot", "running", "Yes"), ("Visible", "disabled", "No"),
+        ("Longer task name", "running", "No"), ("Small", "ready", "Yes"),
+    ]:
+        row = next(line for line in lines if line.strip().startswith(name))
+        assert row.index(state) == header.index("State")
+        assert row.index(enabled) == header.index("Enabled")
+    assert next(i for i, line in enumerate(lines) if "Longer task name" in line) < next(
+        i for i, line in enumerate(lines) if "Small" in line)
+
+    run_cli(monkeypatch, "--target", "tasks", "-V")
+    output = capsys.readouterr().out
+    assert "subtree" not in output and "Inside" in output and "Direct" in output
+    assert r"\microsoft\WINDOWS\Nested" in output
+
+    run_cli(monkeypatch, "--target", "tasks", "--format", "json")
+    standard = capsys.readouterr().out
+    run_cli(monkeypatch, "--target", "tasks", "-V", "--format", "json")
+    assert capsys.readouterr().out == standard
+    task_rows = json.loads(standard)["inventories"]["tasks"]["records"]
+    assert [row["path"] for row in task_rows] == [task.path for task in records]
+    assert all(list(row) == ["path", "state", "enabled"] for row in task_rows)
+
+
+def test_task_columns_align_wide_and_combining_characters(collectors, monkeypatch, capsys):
+    records = (models.ScheduledTask("\\更新中", "ready", True),
+               models.ScheduledTask("\\Cafe\u0301", "running", False))
+    collectors["collect_tasks"].return_value = models.MetadataInventory(records)
+    run_cli(monkeypatch, "--target", "tasks")
+    lines = capsys.readouterr().out.splitlines()
+    assert "    Name    State    Enabled" in lines
+    assert "    更新中  ready    Yes" in lines
+    assert "    Cafe\u0301    running  No" in lines
+
+
+def test_startup_full_text_metadata_preserves_json_schema(collectors, monkeypatch, capsys):
+    base = r"Software\Microsoft\Windows\CurrentVersion"
+    entries = (models.StartupEntry("HKCU", base + r"\Run", "shared", "Office", "%APP%/Office", "REG_EXPAND_SZ"),
+               models.StartupEntry("HKLM", base + r"\RunOnce", "32-bit", "Setup", "setup.exe", "REG_SZ"))
+    collectors["collect_startup"].return_value = models.MetadataInventory(entries)
+    run_cli(monkeypatch, "--target", "startup")
+    output = capsys.readouterr().out
+    assert r"HKCU\Run | Office | %APP%/Office" in output
+    assert r"HKLM\RunOnce | Setup | setup.exe" in output
+    assert base not in output and "REG_SZ" not in output
+
+    run_cli(monkeypatch, "--target", "startup", "-V")
+    output = capsys.readouterr().out
+    assert rf"HKEY_CURRENT_USER\{base}\Run | shared | REG_EXPAND_SZ | Office | %APP%/Office" in output
+    assert rf"HKEY_LOCAL_MACHINE\{base}\RunOnce | 32-bit | REG_SZ | Setup | setup.exe" in output
+    run_cli(monkeypatch, "--target", "startup", "--format", "json")
+    standard = capsys.readouterr().out
+    run_cli(monkeypatch, "--target", "startup", "-V", "--format", "json")
+    assert capsys.readouterr().out == standard
+    startup_rows = json.loads(standard)["inventories"]["startup"]["records"]
+    assert [row["name"] for row in startup_rows] == ["Office", "Setup"]
+    assert all(list(row) == ["hive", "key", "view", "name", "command"] for row in startup_rows)
 
 
 def test_metadata_partial_failures_preserve_other_results(collectors, monkeypatch, capsys):

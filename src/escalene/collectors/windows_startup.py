@@ -46,7 +46,8 @@ def collect_startup() -> MetadataInventory[StartupEntry]:
                             errors.append(f"{source} value {index}: {error}")
                         break
                     if kind in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
-                        records.append(StartupEntry(hive, path, view, name, command))
+                        value_type = "REG_SZ" if kind == winreg.REG_SZ else "REG_EXPAND_SZ"
+                        records.append(StartupEntry(hive, path, view, name, command, value_type))
                     else:
                         errors.append(f"{source} value {name!r}: unsupported registry type {kind}")
                     index += 1

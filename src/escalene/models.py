@@ -70,6 +70,7 @@ class StartupEntry:
     view: str
     name: str
     command: str
+    value_type: str | None = None
 
 
 @dataclass(frozen=True)
