@@ -2,7 +2,7 @@ from pathlib import PureWindowsPath
 from typing import TextIO
 from unicodedata import category, east_asian_width
 
-from escalene.models import ScheduledTask, StartupEntry
+from escalene.models import MetadataInventory, ScheduledTask, StartupEntry, SystemInfo
 
 
 def _name_width(name: str) -> int:
@@ -51,3 +51,23 @@ def print_startup_entries(entries: tuple[StartupEntry, ...], verbose: bool, stre
             print(f"    View    : {entry.view}", file=stream)
             print(f"    Type    : {entry.value_type or 'Unavailable'}", file=stream)
         print(f"    Command : {entry.command}", file=stream)
+
+
+def print_system_info(result: MetadataInventory[SystemInfo], verbose: bool, stream: TextIO) -> None:
+    print(f"Windows system ({result.status})", file=stream)
+    record = result.records[0] if result.records else SystemInfo()
+    fields = (
+        ("Edition", record.edition),
+        ("Display version", record.display_version),
+        ("OS build number", record.build_number),
+        ("Update Build Revision", record.update_build_revision),
+        ("Native OS architecture", record.native_architecture),
+    )
+    for label, value in fields:
+        print(f"  {label}: {value if value is not None else 'Unavailable'}", file=stream)
+
+    if verbose:
+        print(r"  Version source: HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion (native view)", file=stream)
+        print("  Architecture source: IsWow64Process2", file=stream)
+        for error in result.errors:
+            print(f"  {error}", file=stream)

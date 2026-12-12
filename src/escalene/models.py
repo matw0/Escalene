@@ -85,6 +85,15 @@ class StartupEntry:
 
 
 @dataclass(frozen=True)
+class SystemInfo:
+    edition: str | None = None
+    display_version: str | None = None
+    build_number: int | None = None
+    update_build_revision: int | None = None
+    native_architecture: str | None = None
+
+
+@dataclass(frozen=True)
 class MetadataInventory[T]:
     records: tuple[T, ...] = ()
     errors: tuple[str, ...] = ()
@@ -108,4 +117,5 @@ class ScanResult:
     service_enumeration_error: str | None = None
     tasks: MetadataInventory[ScheduledTask] | None = None
     startup: MetadataInventory[StartupEntry] | None = None
+    system: MetadataInventory[SystemInfo] | None = None
 
