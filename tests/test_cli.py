@@ -264,7 +264,7 @@ def test_verbose_token_prints_collected_details(
     assert [line for line in lines if line.startswith("  [Token] ")] == [
         f"  [Token] {error}" for error in errors
     ]
-    collector.assert_called_once_with(include_privileges=True)
+    collector.assert_called_once_with(include_privileges=True, include_groups=True)
     collectors["collect_services"].assert_not_called()
     collectors["collect_processes"].assert_not_called()
 
@@ -294,6 +294,7 @@ def test_token_details_do_not_change_other_output(collectors, monkeypatch, capsy
     assert "S-1-5-21-1-2-3-1001" not in output
     assert "Administrators group enabled in effective token:" not in output
     assert "Privileges:" not in output
+    assert "Groups:" not in output
     collector = collectors["collect_token_context"]
     if args[1] == "processes":
         collector.assert_not_called()
@@ -421,12 +422,26 @@ def token_api(collectors, monkeypatch):
     win32.win32api = Mock()
     win32.win32security = Mock()
     security = win32.win32security
+    security.TokenElevationTypeDefault = 1
+    security.TokenElevationTypeFull = 2
+    security.TokenElevationTypeLimited = 3
+    security.SE_GROUP_MANDATORY = 0x01
+    security.SE_GROUP_ENABLED_BY_DEFAULT = 0x02
+    security.SE_GROUP_ENABLED = 0x04
+    security.SE_GROUP_OWNER = 0x08
+    security.SE_GROUP_USE_FOR_DENY_ONLY = 0x10
+    security.SE_GROUP_INTEGRITY = 0x20
+    security.SE_GROUP_INTEGRITY_ENABLED = 0x40
+    security.SE_GROUP_RESOURCE = 0x20000000
+    security.SE_GROUP_LOGON_ID = -0x40000000
     constants = ModuleType("win32con")
     constants.TOKEN_QUERY = 8
     constants.SE_PRIVILEGE_ENABLED_BY_DEFAULT = 1
     constants.SE_PRIVILEGE_ENABLED = 2
     errors = ModuleType("pywintypes")
     errors.error = FakeWindowsError
+    error_codes = ModuleType("winerror")
+    error_codes.ERROR_NONE_MAPPED = 1332
 
     process = object()
     token = object()
@@ -442,8 +457,10 @@ def token_api(collectors, monkeypatch):
     token_info = {
         security.TokenUser: (sid, 0),
         security.TokenElevation: 1,
+        security.TokenElevationType: security.TokenElevationTypeFull,
         security.TokenIntegrityLevel: (integrity_sid, 0),
         security.TokenPrivileges: (),
+        security.TokenGroups: (),
     }
 
     def get_token_information(handle, info_class):
@@ -455,7 +472,9 @@ def token_api(collectors, monkeypatch):
         return value
 
     security.GetTokenInformation.side_effect = get_token_information
-    for name, module in (("win32", win32), ("win32con", constants), ("pywintypes", errors)):
+    for name, module in (
+        ("win32", win32), ("win32con", constants), ("pywintypes", errors), ("winerror", error_codes)
+    ):
         monkeypatch.setitem(sys.modules, name, module)
     module_name = "escalene.collectors.windows_token"
     with monkeypatch.context() as context:
@@ -472,8 +491,87 @@ def token_api(collectors, monkeypatch):
         win32.win32api.CloseHandle.assert_not_called()
 
 
-def test_verbose_token_reports_current_privilege_states(
-    collectors, token_api, monkeypatch, capsys
+@pytest.mark.parametrize(
+    ("rid", "label"),
+    [
+        (0x0000, "Untrusted"),
+        (0x1000, "Low"),
+        (0x2000, "Medium"),
+        (0x2100, "Medium Plus"),
+        (0x3000, "High"),
+        (0x4000, "System"),
+        (0x5000, "Protected Process"),
+        (0x6ABC, "Unknown (0x6abc)"),
+    ],
+)
+def test_token_integrity_uses_last_sid_subauthority(collectors, token_api, rid, label):
+    security, _, token_info = token_api
+    integrity_sid, _ = token_info[security.TokenIntegrityLevel]
+    integrity_sid.GetSubAuthorityCount.return_value = 3
+    integrity_sid.GetSubAuthority.return_value = rid
+
+    token = collectors["collect_token_context"]()
+
+    assert token.integrity_level == label
+    integrity_sid.GetSubAuthority.assert_called_once_with(2)
+
+
+@pytest.mark.parametrize(
+    ("value", "label"), [(1, "Default"), (2, "Full"), (3, "Limited"), (99, "Unknown (99)")]
+)
+def test_token_elevation_type_is_read_independently_of_token_elevation(
+    collectors, token_api, value, label
+):
+    security, _, token_info = token_api
+    token_info[security.TokenElevation] = 0
+    token_info[security.TokenElevationType] = value
+
+    token = collectors["collect_token_context"]()
+
+    assert token.elevation_type == label
+    assert token.is_elevated is False
+    assert not token.collection_errors
+
+
+@pytest.mark.parametrize("report_format", ["text", "json"])
+@pytest.mark.parametrize(
+    "failed_query", [None, "TokenElevation", "TokenElevationType", "TokenIntegrityLevel"]
+)
+def test_token_summary_reports_integrity_and_elevation_type_independently(
+    token_api, monkeypatch, capsys, report_format, failed_query
+):
+    security, _, token_info = token_api
+    if failed_query is not None:
+        token_info[getattr(security, failed_query)] = FakeWindowsError(5, "Access is denied")
+
+    run_cli(monkeypatch, "--target", "token", "--format", report_format)
+
+    output = capsys.readouterr().out
+    is_elevated = None if failed_query == "TokenElevation" else True
+    elevation_type = None if failed_query == "TokenElevationType" else "Full"
+    integrity_level = None if failed_query == "TokenIntegrityLevel" else "Medium"
+    if report_format == "json":
+        (token,) = json.loads(output)["inventories"]["token"]["records"]
+        assert token["is_elevated"] is is_elevated
+        assert token["elevation_type"] == elevation_type
+        assert token["integrity_level"] == integrity_level
+        assert token["collection_errors"] == (
+            [f"{failed_query}\\5: Access is denied"] if failed_query else []
+        )
+    else:
+        lines = output.splitlines()
+        assert f"Elevated: {is_elevated}" in lines
+        assert f"Elevation type: {elevation_type or 'Unavailable'}" in lines
+        assert f"Integrity: {integrity_level or 'Unavailable'}" in lines
+        assert f"Collection errors: {int(failed_query is not None)}" in lines
+
+
+@pytest.mark.parametrize(
+    "args",
+    [("-V",), ("--format", "json"), ("--format", "json", "-V")],
+)
+def test_token_reports_privilege_states_and_descriptions(
+    token_api, monkeypatch, capsys, args
 ):
     security, flags, token_info = token_api
     token_info[security.TokenPrivileges] = (
@@ -481,75 +579,227 @@ def test_verbose_token_reports_current_privilege_states(
         (40, flags.SE_PRIVILEGE_ENABLED),
         (20, flags.SE_PRIVILEGE_ENABLED_BY_DEFAULT),
         (30, flags.SE_PRIVILEGE_ENABLED | flags.SE_PRIVILEGE_ENABLED_BY_DEFAULT),
+        (50, 0),
     )
     security.LookupPrivilegeName.side_effect = (
         "SeShutdownPrivilege",
         FakeWindowsError(1313, "No such privilege"),
         "SeBackupPrivilege",
         "SeChangeNotifyPrivilege",
+        "SeExampleFuturePrivilege",
     )
-    collector = collectors["collect_token_context"]
-    real_collector = collector.side_effect
-    results = []
-
-    def capture_token(**options):
-        result = real_collector(**options)
-        results.append(result)
-        return result
-
-    collector.side_effect = capture_token
-    run_cli(monkeypatch, "--target", "token", "-V")
-
+    run_cli(monkeypatch, "--target", "token", *args)
     output = capsys.readouterr().out
-    assert output.split("Privileges:\n", 1)[1].splitlines() == [
-        "  LUID 40: Enabled",
-        "  SeBackupPrivilege: Disabled",
-        "  SeChangeNotifyPrivilege: Enabled",
-        "  SeShutdownPrivilege: Enabled",
-        "  [Token] LookupPrivilegeName (LUID 40): 1313: No such privilege",
-    ]
-    assert "Collection errors: 1" in output.splitlines()
-    assert [(entry.luid, entry.attributes) for entry in results[0].privileges] == [
-        (10, 2), (40, 2), (20, 1), (30, 3)
-    ]
+    error = "LookupPrivilegeName (LUID 40): 1313: No such privilege"
+    if args == ("-V",):
+        assert output.split("Privileges:\n", 1)[1].splitlines() == [
+            "  LUID 40: Enabled",
+            "  SeBackupPrivilege: Disabled - Read files and directories for backup.",
+            "  SeChangeNotifyPrivilege: Enabled - Receive file change notifications and bypass directory traversal checks.",
+            "  SeExampleFuturePrivilege: Disabled",
+            "  SeShutdownPrivilege: Enabled - Shut down the local computer.",
+            f"  [Token] {error}",
+        ]
+        assert "Collection errors: 1" in output.splitlines()
+    else:
+        token, = json.loads(output)["inventories"]["token"]["records"]
+        assert token["collection_errors"] == [error]
+        assert [
+            (row["luid"], row["attributes"], row["name"], row["is_enabled"], row["description"])
+            for row in token["privileges"]
+        ] == [
+            (10, 2, "SeShutdownPrivilege", True, "Shut down the local computer."),
+            (40, 2, None, True, None),
+            (20, 1, "SeBackupPrivilege", False, "Read files and directories for backup."),
+            (
+                30, 3, "SeChangeNotifyPrivilege", True,
+                "Receive file change notifications and bypass directory traversal checks.",
+            ),
+            (50, 0, "SeExampleFuturePrivilege", False, None),
+        ]
     assert [call.args for call in security.LookupPrivilegeName.call_args_list] == [
-        (None, 10), (None, 40), (None, 20), (None, 30)
+        (None, 10), (None, 40), (None, 20), (None, 30), (None, 50)
     ]
 
 
+@pytest.mark.parametrize("args", [("-V",), ("--format", "json")])
 @pytest.mark.parametrize("query_fails", [False, True])
-def test_verbose_token_distinguishes_empty_and_unavailable_privileges(
-    token_api, monkeypatch, capsys, query_fails
+def test_token_distinguishes_empty_and_unavailable_privileges(
+    token_api, monkeypatch, capsys, query_fails, args
 ):
     security, _, token_info = token_api
     if query_fails:
         token_info[security.TokenPrivileges] = FakeWindowsError(5, "Access is denied")
-    run_cli(monkeypatch, "--target", "token", "-V")
+    run_cli(monkeypatch, "--target", "token", *args)
+    output = capsys.readouterr().out
 
-    lines = capsys.readouterr().out.splitlines()
-    assert "Account: EXAMPLE\\ExampleUser" in lines
-    assert "User SID: S-1-5-21-1-2-3-1001" in lines
-    assert "Elevated: True" in lines
-    assert "Integrity: Medium" in lines
-    assert "Administrators group enabled in effective token: Yes" in lines
-    assert f"Collection errors: {int(query_fails)}" in lines
-    if query_fails:
-        assert "  Privilege inventory unavailable" in lines
-        assert lines.count("  [Token] TokenPrivileges: 5: Access is denied") == 1
+    error = "TokenPrivileges: 5: Access is denied"
+    if args == ("-V",):
+        lines = output.splitlines()
+        assert "Account: EXAMPLE\\ExampleUser" in lines
+        assert "User SID: S-1-5-21-1-2-3-1001" in lines
+        assert "Elevated: True" in lines
+        assert "Integrity: Medium" in lines
+        assert "Administrators group enabled in effective token: Yes" in lines
+        assert f"Collection errors: {int(query_fails)}" in lines
+        if query_fails:
+            assert "  Privilege inventory unavailable" in lines
+            assert lines.count(f"  [Token] {error}") == 1
+        else:
+            assert "  No privileges present" in lines
+            assert not any(line.startswith("  [Token] ") for line in lines)
     else:
-        assert "  No privileges present" in lines
-        assert not any(line.startswith("  [Token] ") for line in lines)
+        token, = json.loads(output)["inventories"]["token"]["records"]
+        assert token["privileges"] == (None if query_fails else [])
+        assert token["collection_errors"] == ([error] if query_fails else [])
+        assert token["groups"] == []
     security.LookupPrivilegeName.assert_not_called()
 
 
-def test_token_collector_skips_privilege_query_by_default(collectors, token_api):
+def test_token_collector_skips_detail_queries_by_default(collectors, token_api):
     security, _, _ = token_api
     result = collectors["collect_token_context"]()
     assert result.privileges is None
-    assert security.TokenPrivileges not in [
-        call.args[1] for call in security.GetTokenInformation.call_args_list
-    ]
+    assert result.groups is None
+    queries = [call.args[1] for call in security.GetTokenInformation.call_args_list]
+    assert security.TokenPrivileges not in queries
+    assert security.TokenGroups not in queries
     security.LookupPrivilegeName.assert_not_called()
+
+
+@pytest.mark.parametrize("target", ["all", "services", "token"])
+@pytest.mark.parametrize("verbose", [False, True])
+def test_json_requests_group_and_privilege_details_only_for_token_target(
+    collectors, token_api, monkeypatch, capsys, target, verbose
+):
+    security, _, _ = token_api
+    args = ("-V",) if verbose else ()
+    run_cli(monkeypatch, "--target", target, "--format", "json", *args)
+
+    token, = json.loads(capsys.readouterr().out)["inventories"]["token"]["records"]
+    assert token["groups"] == ([] if target == "token" else None)
+    assert token["privileges"] == ([] if target == "token" else None)
+    queries = [call.args[1] for call in security.GetTokenInformation.call_args_list]
+    assert queries.count(security.TokenGroups) == int(target == "token")
+    assert queries.count(security.TokenPrivileges) == int(target == "token")
+    if target == "token":
+        collectors["collect_token_context"].assert_called_once_with(
+            include_privileges=True, include_groups=True
+        )
+    else:
+        collectors["collect_token_context"].assert_called_once_with()
+
+
+@pytest.mark.parametrize("report_format", ["text", "json"])
+def test_token_groups_preserve_sids_and_decode_unsigned_attributes(
+    token_api, monkeypatch, capsys, report_format
+):
+    security, _, token_info = token_api
+    group_sids = [object() for _ in range(4)]
+    sid_strings = ["S-1-5-32-545", "S-1-5-5-0-42", "S-1-5-11", "S-1-5-32-546"]
+    token_info[security.TokenGroups] = tuple(zip(group_sids, (0x2000008F, -0x40000000, 0x40000060, 0x10)))
+    security.ConvertSidToStringSid.side_effect = ["S-1-5-21-1-2-3-1001", *sid_strings]
+    security.LookupAccountSid.side_effect = [
+        ("ExampleUser", "EXAMPLE", 1),
+        ("Grüppe", "DÖM", 4),
+        FakeWindowsError(1332, "No account mapping"),
+        ("Authentifiés", "", 5),
+        FakeWindowsError(5, "Access is denied"),
+    ]
+
+    run_cli(monkeypatch, "--target", "token", "-V", "--format", report_format)
+
+    output = capsys.readouterr().out
+    first_flags = [
+        "SE_GROUP_MANDATORY", "SE_GROUP_ENABLED_BY_DEFAULT", "SE_GROUP_ENABLED",
+        "SE_GROUP_OWNER", "SE_GROUP_RESOURCE",
+    ]
+    error = "TokenGroups LookupAccountSid (S-1-5-32-546): 5: Access is denied"
+    if report_format == "json":
+        token, = json.loads(output)["inventories"]["token"]["records"]
+        assert token["groups"] == [
+            {
+                "sid": sid_strings[0], "account_name": "DÖM\\Grüppe",
+                "attributes": 0x2000008F, "flags": first_flags,
+            },
+            {
+                "sid": sid_strings[1], "account_name": None,
+                "attributes": 0xC0000000, "flags": ["SE_GROUP_LOGON_ID"],
+            },
+            {
+                "sid": sid_strings[2], "account_name": "Authentifiés",
+                "attributes": 0x40000060, "flags": ["SE_GROUP_INTEGRITY", "SE_GROUP_INTEGRITY_ENABLED"],
+            },
+            {
+                "sid": sid_strings[3], "account_name": None,
+                "attributes": 0x10, "flags": ["SE_GROUP_USE_FOR_DENY_ONLY"],
+            },
+        ]
+        assert token["collection_errors"] == [error]
+    else:
+        assert output.split("Groups:\n", 1)[1].split("Privileges:", 1)[0].splitlines() == [
+            f"  DÖM\\Grüppe (S-1-5-32-545) [0x2000008f] {', '.join(first_flags)}",
+            "  S-1-5-5-0-42 [0xc0000000] SE_GROUP_LOGON_ID",
+            "  Authentifiés (S-1-5-11) [0x40000060] SE_GROUP_INTEGRITY, SE_GROUP_INTEGRITY_ENABLED",
+            "  S-1-5-32-546 [0x00000010] SE_GROUP_USE_FOR_DENY_ONLY",
+        ]
+        assert [line for line in output.splitlines() if line.startswith("  [Token] ")] == [
+            f"  [Token] {error}"
+        ]
+    assert [call.args for call in security.ConvertSidToStringSid.call_args_list[1:]] == [
+        (sid,) for sid in group_sids
+    ]
+    assert [call.args for call in security.LookupAccountSid.call_args_list[1:]] == [
+        (None, sid) for sid in group_sids
+    ]
+
+
+def test_group_sid_conversion_failure_preserves_account_and_flags(collectors, token_api):
+    security, _, token_info = token_api
+    token_info[security.TokenGroups] = ((object(), 0), (object(), 0x80000000))
+    security.ConvertSidToStringSid.side_effect = [
+        "S-1-5-21-1-2-3-1001", FakeWindowsError(1337, "Invalid SID"), "S-1-5-32-545",
+    ]
+    security.LookupAccountSid.side_effect = [
+        ("ExampleUser", "EXAMPLE", 1), ("Local", "", 4), ("Users", "BUILTIN", 4),
+    ]
+
+    token = collectors["collect_token_context"](include_groups=True)
+
+    assert token.groups == (
+        models.TokenGroup(None, "Local", 0, ()),
+        models.TokenGroup("S-1-5-32-545", r"BUILTIN\Users", 0x80000000, ()),
+    )
+    assert token.collection_errors == ["TokenGroups entry 1 ConvertSidToStringSid: 1337: Invalid SID"]
+
+
+@pytest.mark.parametrize("report_format", ["text", "json"])
+@pytest.mark.parametrize("query_fails", [False, True])
+def test_token_reports_empty_or_unavailable_group_inventory(
+    token_api, monkeypatch, capsys, report_format, query_fails
+):
+    security, _, token_info = token_api
+    if query_fails:
+        token_info[security.TokenGroups] = FakeWindowsError(5, "Access is denied")
+
+    run_cli(monkeypatch, "--target", "token", "-V", "--format", report_format)
+
+    output = capsys.readouterr().out
+    error = "TokenGroups: 5: Access is denied"
+    if report_format == "json":
+        token, = json.loads(output)["inventories"]["token"]["records"]
+        assert token["groups"] == (None if query_fails else [])
+        assert token["privileges"] == []
+        assert token["integrity_level"] == "Medium"
+        assert token["collection_errors"] == ([error] if query_fails else [])
+    else:
+        message = "Group inventory unavailable" if query_fails else "No groups present"
+        assert f"Groups:\n  {message}\n" in output
+        assert "No privileges present" in output
+        assert "Integrity: Medium" in output
+        assert (f"  [Token] {error}" in output) == query_fails
+    security.ConvertSidToStringSid.assert_called_once()
+    security.LookupAccountSid.assert_called_once()
 
 
 @pytest.mark.parametrize("target", ["all", "services", "token", "processes", "tasks", "startup"])
