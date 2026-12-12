@@ -2,7 +2,14 @@ from pathlib import PureWindowsPath
 from typing import TextIO
 from unicodedata import category, east_asian_width
 
-from escalene.models import InstallerPolicy, MetadataInventory, ScheduledTask, StartupEntry, SystemInfo
+from escalene.models import (
+    InstallerPolicy,
+    LsaProtectionObservation,
+    MetadataInventory,
+    ScheduledTask,
+    StartupEntry,
+    SystemInfo,
+)
 
 
 def _name_width(name: str) -> int:
@@ -75,6 +82,36 @@ def _print_installer_policy(policy: InstallerPolicy | None, verbose: bool, strea
             print(f"    {observation.diagnostic}", file=stream)
 
 
+def _print_lsa_protection(observation: LsaProtectionObservation | None, verbose: bool, stream: TextIO) -> None:
+    states = {
+        "explicit_zero": "Explicit zero configuration",
+        "configured_with_uefi_lock": "Configured with UEFI lock",
+        "configured_without_uefi_lock": "Configured without UEFI lock (where supported)",
+        "absent": "Absent",
+        "unexpected": "Unexpected",
+        "unavailable": "Unavailable",
+    }
+    print("\nLSA protection configuration", file=stream)
+    state = states[observation.state] if observation is not None else "Unavailable"
+    print(f"  RunAsPPL: {state}", file=stream)
+    if not verbose:
+        return
+
+    if observation is not None:
+        print(f"    Source: {observation.source}", file=stream)
+        if observation.registry_type is not None:
+            registry_type = "REG_DWORD (4)" if observation.registry_type == 4 else observation.registry_type
+            print(f"    Registry type: {registry_type}", file=stream)
+        if observation.byte_length is not None:
+            print(f"    Byte length: {observation.byte_length}", file=stream)
+        if observation.value is not None:
+            print(f"    Value: {observation.value}", file=stream)
+        # Query failures already appear in the inventory diagnostics.
+        if observation.state != "unavailable" and observation.diagnostic:
+            print(f"    {observation.diagnostic}", file=stream)
+    print("    Runtime LSASS protection: Unassessed", file=stream)
+
+
 def print_system_info(result: MetadataInventory[SystemInfo], verbose: bool, stream: TextIO) -> None:
     print(f"Windows system ({result.status})", file=stream)
     record = result.records[0] if result.records else SystemInfo()
@@ -95,3 +132,4 @@ def print_system_info(result: MetadataInventory[SystemInfo], verbose: bool, stre
             print(f"  {error}", file=stream)
 
     _print_installer_policy(record.installer_policy, verbose, stream)
+    _print_lsa_protection(record.lsa_protection, verbose, stream)

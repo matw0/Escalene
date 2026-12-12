@@ -15,6 +15,8 @@ HIDDEN_PROCESS_ERROR = "OpenProcess: 5: Access is denied."
 PROCESS_PATH = r"C:\Windows\example.exe"
 MACHINE_POLICY_SOURCE = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\Installer"
 USER_POLICY_SOURCE = r"HKCU\SOFTWARE\Policies\Microsoft\Windows\Installer"
+LSA_SOURCE = r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa"
+LSA_PROTECTION = models.LsaProtectionObservation("configured_without_uefi_lock", LSA_SOURCE, 4, 4, 2)
 INSTALLER_POLICY = models.InstallerPolicy(
     models.InstallerPolicyObservation("absent", MACHINE_POLICY_SOURCE, diagnostic="Registry key is missing"),
     models.InstallerPolicyObservation("disabled", USER_POLICY_SOURCE, 4, 4, 0),
@@ -33,7 +35,9 @@ def collectors(monkeypatch):
         ),
         "collect_system": (
             "windows_system",
-            models.MetadataInventory((models.SystemInfo("Professional", "24H2", 26100, 0, "x64", INSTALLER_POLICY),)),
+            models.MetadataInventory((
+                models.SystemInfo("Professional", "24H2", 26100, 0, "x64", INSTALLER_POLICY, LSA_PROTECTION),
+            )),
         ),
         "collect_token_context": (
             "windows_token",
@@ -853,6 +857,10 @@ def test_json_report_contains_requested_inventories(collectors, monkeypatch, cap
                     "byte_length": 4, "value": 0, "diagnostic": None,
                 },
             },
+            "lsa_protection": {
+                "state": "configured_without_uefi_lock", "source": LSA_SOURCE, "registry_type": 4,
+                "byte_length": 4, "value": 2, "diagnostic": None,
+            },
         }]
     if target in ("tasks", "startup", "system"):
         assert report["findings"] == []
@@ -898,16 +906,63 @@ def test_system_text_shows_evidence_and_verbose_diagnostics(collectors, monkeypa
     assert output.count("Access is denied") == int(verbose)
 
 
+@pytest.mark.parametrize("verbose", [False, True])
+@pytest.mark.parametrize(
+    ("state", "label", "kind", "length", "value", "diagnostic"),
+    [
+        ("explicit_zero", "Explicit zero configuration", 4, 4, 0, None),
+        ("configured_with_uefi_lock", "Configured with UEFI lock", 4, 4, 1, None),
+        ("configured_without_uefi_lock", "Configured without UEFI lock (where supported)", 4, 4, 2, None),
+        ("absent", "Absent", None, None, None, "Registry value is missing"),
+        ("unexpected", "Unexpected", 1, 10, None, "Unexpected registry type (expected REG_DWORD)"),
+        ("unavailable", "Unavailable", None, None, None, "Access denied"),
+    ],
+)
+def test_system_text_shows_lsa_configuration(
+    collectors, monkeypatch, capsys, verbose, state, label, kind, length, value, diagnostic,
+):
+    observation = models.LsaProtectionObservation(state, LSA_SOURCE, kind, length, value, diagnostic)
+    errors = (f"RunAsPPL ({LSA_SOURCE}): {diagnostic}",) if state == "unavailable" else ()
+    collectors["collect_system"].return_value = models.MetadataInventory(
+        (models.SystemInfo(lsa_protection=observation),), errors,
+    )
+
+    run_cli(monkeypatch, "--target", "system", *(("-V",) if verbose else ()))
+
+    output = capsys.readouterr().out
+    _, _, lsa_section = output.partition("\nLSA protection configuration\n")
+    expected = [f"  RunAsPPL: {label}"]
+    if verbose:
+        expected.append(f"    Source: {LSA_SOURCE}")
+        if kind is not None:
+            expected.append(f"    Registry type: {'REG_DWORD (4)' if kind == 4 else kind}")
+        if length is not None:
+            expected.append(f"    Byte length: {length}")
+        if value is not None:
+            expected.append(f"    Value: {value}")
+        if diagnostic is not None and state != "unavailable":
+            expected.append(f"    {diagnostic}")
+        expected.append("    Runtime LSASS protection: Unassessed")
+    assert lsa_section.splitlines() == expected
+    if diagnostic:
+        assert output.count(diagnostic) == int(verbose)
+
+
 def test_system_json_partial_and_unavailable_reports(collectors, monkeypatch, capsys, tmp_path):
     error = f"AlwaysInstallElevated ({MACHINE_POLICY_SOURCE}): Access is denied"
+    lsa_error = f"RunAsPPL ({LSA_SOURCE}): RegQueryValueExW failed (Windows error 5)"
     policy = models.InstallerPolicy(
         models.InstallerPolicyObservation("unavailable", MACHINE_POLICY_SOURCE, diagnostic="Access is denied"),
         models.InstallerPolicyObservation(
             "unexpected", USER_POLICY_SOURCE, 1, 10, diagnostic="Unexpected registry type (expected REG_DWORD)",
         ),
     )
+    lsa = models.LsaProtectionObservation(
+        "unavailable", LSA_SOURCE, diagnostic="RegQueryValueExW failed (Windows error 5)",
+    )
     collectors["collect_system"].return_value = models.MetadataInventory(
-        (models.SystemInfo(update_build_revision=0, installer_policy=policy),), (error,),
+        (models.SystemInfo(update_build_revision=0, installer_policy=policy, lsa_protection=lsa),),
+        (error, lsa_error),
     )
     output = tmp_path / "system.json"
     run_cli(monkeypatch, "--target", "system", "--format", "json", "--output", str(output))
@@ -936,8 +991,12 @@ def test_system_json_partial_and_unavailable_reports(collectors, monkeypatch, ca
                     "byte_length": 10, "value": None, "diagnostic": "Unexpected registry type (expected REG_DWORD)",
                 },
             },
+            "lsa_protection": {
+                "state": "unavailable", "source": LSA_SOURCE, "registry_type": None,
+                "byte_length": None, "value": None, "diagnostic": "RegQueryValueExW failed (Windows error 5)",
+            },
         }],
-        "error": error,
+        "error": "\n".join((error, lsa_error)),
     }
 
     collectors["collect_system"].return_value = models.MetadataInventory(errors=("all system queries failed",))
@@ -969,6 +1028,9 @@ def test_combined_text_groups_metadata_under_its_heading(collectors, monkeypatch
     assert text.index("Windows system (collected)") < policy_heading
     assert policy_heading < text.index("AlwaysInstallElevated (Machine): Absent")
     assert policy_heading < text.index("AlwaysInstallElevated (User): Disabled")
+    assert policy_heading < text.index("LSA protection configuration") < text.index(
+        "RunAsPPL: Configured without UEFI lock (where supported)"
+    )
 
 
 def test_task_groups_and_windows_subtree(collectors, monkeypatch, capsys):

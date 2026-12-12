@@ -101,6 +101,31 @@ architecture query. Escalene uses the native architecture reported by Windows
 and marks the field unavailable when the query cannot confirm it.
 [Windows architecture query documentation](https://learn.microsoft.com/en-us/windows/win32/api/wow64apiset/nf-wow64apiset-iswow64process2)
 
+### LSA protection configuration
+
+The system inventory queries the machine's `RunAsPPL` registry value in
+`HKLM\SYSTEM\CurrentControlSet\Control\Lsa` with read-only access. It runs
+without elevation.
+
+| Registry observation | Configuration meaning |
+| --- | --- |
+| Four-byte DWORD 0 | Explicit zero configuration |
+| Four-byte DWORD 1 | Configured with UEFI lock |
+| Four-byte DWORD 2 | Configured without UEFI lock, where supported |
+| Missing key or value | Absent |
+| Unsupported type, byte length, or DWORD value | Unexpected |
+| Query failure | Unavailable |
+
+These states describe the registry configuration. Windows may enable protection
+automatically, and a previously set UEFI lock may persist after the registry
+value changes. Microsoft documents enforcement of value 2 on Windows 11
+version 22H2 and later. Actual LSASS runtime protection remains unassessed.
+[Microsoft LSA protection documentation](https://learn.microsoft.com/en-us/windows-server/security/credentials-protection-and-management/configuring-additional-lsa-protection)
+
+Verbose text and the schema v1 `lsa_protection` object show the source, available
+type and length, observed DWORD, and diagnostic. A RunAsPPL query failure
+preserves any collected OS and Windows Installer policy evidence.
+
 ## Scheduled tasks and startup metadata
 
 `tasks` traverses accessible folders in the local Task Scheduler, including

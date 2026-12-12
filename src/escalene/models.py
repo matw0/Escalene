@@ -101,6 +101,26 @@ class InstallerPolicy:
     current_user: InstallerPolicyObservation
 
 
+type LsaProtectionState = Literal[
+    "explicit_zero",
+    "configured_with_uefi_lock",
+    "configured_without_uefi_lock",
+    "absent",
+    "unexpected",
+    "unavailable",
+]
+
+
+@dataclass(frozen=True)
+class LsaProtectionObservation:
+    state: LsaProtectionState
+    source: str
+    registry_type: int | None = None
+    byte_length: int | None = None
+    value: int | None = None
+    diagnostic: str | None = None
+
+
 @dataclass(frozen=True)
 class SystemInfo:
     edition: str | None = None
@@ -109,6 +129,7 @@ class SystemInfo:
     update_build_revision: int | None = None
     native_architecture: str | None = None
     installer_policy: InstallerPolicy | None = None
+    lsa_protection: LsaProtectionObservation | None = None
 
 
 @dataclass(frozen=True)
