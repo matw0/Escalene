@@ -13,6 +13,12 @@ from escalene import models
 PROCESS_ERROR = "Run as account lookup: 5 | Access is denied."
 HIDDEN_PROCESS_ERROR = "OpenProcess: 5: Access is denied."
 PROCESS_PATH = r"C:\Windows\example.exe"
+MACHINE_POLICY_SOURCE = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\Installer"
+USER_POLICY_SOURCE = r"HKCU\SOFTWARE\Policies\Microsoft\Windows\Installer"
+INSTALLER_POLICY = models.InstallerPolicy(
+    models.InstallerPolicyObservation("absent", MACHINE_POLICY_SOURCE, diagnostic="Registry key is missing"),
+    models.InstallerPolicyObservation("disabled", USER_POLICY_SOURCE, 4, 4, 0),
+)
 
 
 @pytest.fixture
@@ -27,7 +33,7 @@ def collectors(monkeypatch):
         ),
         "collect_system": (
             "windows_system",
-            models.MetadataInventory((models.SystemInfo("Professional", "24H2", 26100, 0, "x64"),)),
+            models.MetadataInventory((models.SystemInfo("Professional", "24H2", 26100, 0, "x64", INSTALLER_POLICY),)),
         ),
         "collect_token_context": (
             "windows_token",
@@ -837,6 +843,16 @@ def test_json_report_contains_requested_inventories(collectors, monkeypatch, cap
             "build_number": 26100,
             "update_build_revision": 0,
             "native_architecture": "x64",
+            "installer_policy": {
+                "machine": {
+                    "state": "absent", "source": MACHINE_POLICY_SOURCE, "registry_type": None,
+                    "byte_length": None, "value": None, "diagnostic": "Registry key is missing",
+                },
+                "current_user": {
+                    "state": "disabled", "source": USER_POLICY_SOURCE, "registry_type": 4,
+                    "byte_length": 4, "value": 0, "diagnostic": None,
+                },
+            },
         }]
     if target in ("tasks", "startup", "system"):
         assert report["findings"] == []
@@ -847,8 +863,15 @@ def test_json_report_contains_requested_inventories(collectors, monkeypatch, cap
 @pytest.mark.parametrize("verbose", [False, True])
 def test_system_text_shows_evidence_and_verbose_diagnostics(collectors, monkeypatch, capsys, verbose):
     error = "DisplayVersion: registry value is missing"
+    machine_error = f"AlwaysInstallElevated ({MACHINE_POLICY_SOURCE}): Access is denied"
+    policy = models.InstallerPolicy(
+        models.InstallerPolicyObservation("unavailable", MACHINE_POLICY_SOURCE, diagnostic="Access is denied"),
+        models.InstallerPolicyObservation(
+            "unexpected", USER_POLICY_SOURCE, 4, 4, 2, "Unexpected REG_DWORD value (expected 0 or 1)",
+        ),
+    )
     collectors["collect_system"].return_value = models.MetadataInventory(
-        (models.SystemInfo("Professional", None, 26100, 0, "ARM64"),), (error,),
+        (models.SystemInfo("Professional", None, 26100, 0, "ARM64", policy),), (error, machine_error),
     )
     args = ("-V",) if verbose else ()
     run_cli(monkeypatch, "--target", "system", *args)
@@ -863,18 +886,37 @@ def test_system_text_shows_evidence_and_verbose_diagnostics(collectors, monkeypa
     assert (r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion" in output) == verbose
     assert ("IsWow64Process2" in output) == verbose
     assert (error in output) == verbose
+    assert "Windows Installer policy" in output
+    assert output.count("AlwaysInstallElevated (Machine): Unavailable") == 1
+    assert output.count("AlwaysInstallElevated (User): Unexpected") == 1
+    assert (f"Source: {MACHINE_POLICY_SOURCE}" in output) == verbose
+    assert (f"Source: {USER_POLICY_SOURCE}" in output) == verbose
+    assert ("Registry type: REG_DWORD (4)" in output) == verbose
+    assert ("Byte length: 4" in output) == verbose
+    assert ("Value: 2" in output) == verbose
+    assert ("Unexpected REG_DWORD value (expected 0 or 1)" in output) == verbose
+    assert output.count("Access is denied") == int(verbose)
 
 
 def test_system_json_partial_and_unavailable_reports(collectors, monkeypatch, capsys, tmp_path):
-    error = "EditionID: registry value is missing"
+    error = f"AlwaysInstallElevated ({MACHINE_POLICY_SOURCE}): Access is denied"
+    policy = models.InstallerPolicy(
+        models.InstallerPolicyObservation("unavailable", MACHINE_POLICY_SOURCE, diagnostic="Access is denied"),
+        models.InstallerPolicyObservation(
+            "unexpected", USER_POLICY_SOURCE, 1, 10, diagnostic="Unexpected registry type (expected REG_DWORD)",
+        ),
+    )
     collectors["collect_system"].return_value = models.MetadataInventory(
-        (models.SystemInfo(update_build_revision=0),), (error,),
+        (models.SystemInfo(update_build_revision=0, installer_policy=policy),), (error,),
     )
     output = tmp_path / "system.json"
     run_cli(monkeypatch, "--target", "system", "--format", "json", "--output", str(output))
 
     assert capsys.readouterr().out == ""
-    report = json.loads(output.read_text(encoding="utf-8"))
+    raw_report = output.read_text(encoding="utf-8")
+    run_cli(monkeypatch, "--target", "system", "-V", "--format", "json")
+    assert capsys.readouterr().out == raw_report
+    report = json.loads(raw_report)
     assert report["schema_version"] == 1
     assert report["inventories"]["system"] == {
         "status": "partial",
@@ -884,6 +926,16 @@ def test_system_json_partial_and_unavailable_reports(collectors, monkeypatch, ca
             "build_number": None,
             "update_build_revision": 0,
             "native_architecture": None,
+            "installer_policy": {
+                "machine": {
+                    "state": "unavailable", "source": MACHINE_POLICY_SOURCE, "registry_type": None,
+                    "byte_length": None, "value": None, "diagnostic": "Access is denied",
+                },
+                "current_user": {
+                    "state": "unexpected", "source": USER_POLICY_SOURCE, "registry_type": 1,
+                    "byte_length": 10, "value": None, "diagnostic": "Unexpected registry type (expected REG_DWORD)",
+                },
+            },
         }],
         "error": error,
     }
@@ -913,6 +965,10 @@ def test_combined_text_groups_metadata_under_its_heading(collectors, monkeypatch
     run_cli(monkeypatch, "--target", "all")
     text = capsys.readouterr().out
     assert "Daily" not in text and "%TEMP%/App" not in text
+    policy_heading = text.index("Windows Installer policy")
+    assert text.index("Windows system (collected)") < policy_heading
+    assert policy_heading < text.index("AlwaysInstallElevated (Machine): Absent")
+    assert policy_heading < text.index("AlwaysInstallElevated (User): Disabled")
 
 
 def test_task_groups_and_windows_subtree(collectors, monkeypatch, capsys):

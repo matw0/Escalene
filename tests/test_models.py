@@ -78,4 +78,5 @@ def test_system_info_uses_unavailable_defaults():
     assert info.build_number is None
     assert info.update_build_revision is None
     assert info.native_architecture is None
+    assert info.installer_policy is None
     assert ScanResult().system is None

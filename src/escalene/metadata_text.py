@@ -2,7 +2,7 @@ from pathlib import PureWindowsPath
 from typing import TextIO
 from unicodedata import category, east_asian_width
 
-from escalene.models import MetadataInventory, ScheduledTask, StartupEntry, SystemInfo
+from escalene.models import InstallerPolicy, MetadataInventory, ScheduledTask, StartupEntry, SystemInfo
 
 
 def _name_width(name: str) -> int:
@@ -53,6 +53,28 @@ def print_startup_entries(entries: tuple[StartupEntry, ...], verbose: bool, stre
         print(f"    Command : {entry.command}", file=stream)
 
 
+def _print_installer_policy(policy: InstallerPolicy | None, verbose: bool, stream: TextIO) -> None:
+    print("\nWindows Installer policy", file=stream)
+    scopes = (("Machine", policy.machine if policy else None), ("User", policy.current_user if policy else None))
+    for scope, observation in scopes:
+        state = observation.state.capitalize() if observation else "Unavailable"
+        print(f"  AlwaysInstallElevated ({scope}): {state}", file=stream)
+        if not verbose or observation is None:
+            continue
+
+        print(f"    Source: {observation.source}", file=stream)
+        if observation.registry_type is not None:
+            registry_type = "REG_DWORD (4)" if observation.registry_type == 4 else observation.registry_type
+            print(f"    Registry type: {registry_type}", file=stream)
+        if observation.byte_length is not None:
+            print(f"    Byte length: {observation.byte_length}", file=stream)
+        if observation.value is not None:
+            print(f"    Value: {observation.value}", file=stream)
+        # Unavailable observations already have a scope-specific inventory diagnostic.
+        if observation.state != "unavailable" and observation.diagnostic:
+            print(f"    {observation.diagnostic}", file=stream)
+
+
 def print_system_info(result: MetadataInventory[SystemInfo], verbose: bool, stream: TextIO) -> None:
     print(f"Windows system ({result.status})", file=stream)
     record = result.records[0] if result.records else SystemInfo()
@@ -71,3 +93,5 @@ def print_system_info(result: MetadataInventory[SystemInfo], verbose: bool, stre
         print("  Architecture source: IsWow64Process2", file=stream)
         for error in result.errors:
             print(f"  {error}", file=stream)
+
+    _print_installer_policy(record.installer_policy, verbose, stream)

@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Literal
 
 
 class EnumerationError(Exception):
@@ -85,12 +86,29 @@ class StartupEntry:
 
 
 @dataclass(frozen=True)
+class InstallerPolicyObservation:
+    state: Literal["enabled", "disabled", "absent", "unexpected", "unavailable"]
+    source: str
+    registry_type: int | None = None
+    byte_length: int | None = None
+    value: int | None = None
+    diagnostic: str | None = None
+
+
+@dataclass(frozen=True)
+class InstallerPolicy:
+    machine: InstallerPolicyObservation
+    current_user: InstallerPolicyObservation
+
+
+@dataclass(frozen=True)
 class SystemInfo:
     edition: str | None = None
     display_version: str | None = None
     build_number: int | None = None
     update_build_revision: int | None = None
     native_architecture: str | None = None
+    installer_policy: InstallerPolicy | None = None
 
 
 @dataclass(frozen=True)
