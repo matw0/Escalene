@@ -35,6 +35,7 @@ class TokenPrivilege:
     attributes: int
     name: str | None
     is_enabled: bool
+    description: str | None = None
 
 
 @dataclass(frozen=True)

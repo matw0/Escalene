@@ -3,6 +3,7 @@ import win32con
 import winerror
 import pywintypes
 from escalene.models import Token, TokenGroup, TokenPrivilege
+from escalene.privilege_metadata import PRIVILEGE_DESCRIPTIONS
 
 
 # pywin32 can expose the DWORD attributes and masks as signed integers.
@@ -97,6 +98,7 @@ def collect_token_privileges(
                 attributes=attributes,
                 name=name,
                 is_enabled=bool(attributes & win32con.SE_PRIVILEGE_ENABLED),
+                description=PRIVILEGE_DESCRIPTIONS.get(name) if name is not None else None,
             )
         )
     return tuple(privileges)

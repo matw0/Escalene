@@ -43,8 +43,7 @@ The token summary reports whether the current process token is elevated, its
 elevation type (`Default`, `Full`, or `Limited`), and its integrity level. An
 unrecognized elevation type appears as `Unknown (<value>)`. JSON includes these
 fields as `is_elevated`, `elevation_type`, and `integrity_level`. If one query
-fails, its JSON field is `null` and the report records a collection error. Use
-`--target token -V` to include the token privilege inventory.
+fails, its JSON field is `null` and the report records a collection error.
 
 `--target token -V` and `--target token --format json` also query the current
 token's groups. Each row reports the SID, resolved account name when available,
@@ -53,6 +52,13 @@ Windows cannot map it to an account name. In JSON, `groups` is `[]` for a
 successful query with zero groups and `null` if group collection is unavailable
 or was skipped. Group query and unexpected lookup failures appear in
 `collection_errors`.
+
+Both commands list the current token's privileges and report whether each is
+enabled. Known privileges include a static English description. A privilege
+with no description still appears in the report, with `description: null` in
+JSON. The JSON `privileges` field is `[]` for a successful query with zero
+privileges and `null` if collection is unavailable or was skipped.
+[Microsoft Windows privilege constants](https://learn.microsoft.com/en-us/windows/win32/secauthz/privilege-constants)
 
 Progress messages go to stderr. With `--output`, the report goes to the
 specified file, replacing it after rendering succeeds. A file-write error

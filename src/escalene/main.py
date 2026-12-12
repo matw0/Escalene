@@ -133,7 +133,7 @@ def collect_scan(args: argparse.Namespace) -> ScanResult:
 
     with spinner(message):
         if detailed_token:
-            token = collect_token_context(include_privileges=args.verbose, include_groups=True)
+            token = collect_token_context(include_privileges=True, include_groups=True)
         elif args.target in ("token", "services", "all"):
             token = collect_token_context()
 
@@ -238,11 +238,13 @@ def render_text(scan: ScanResult, args: argparse.Namespace, stream: TextIO) -> N
                     (
                         privilege.name or f"LUID {privilege.luid}",
                         "Enabled" if privilege.is_enabled else "Disabled",
+                        privilege.description or "",
                     )
                     for privilege in token.privileges
                 )
-                for name, state in rows:
-                    line(f"  {name}: {state}")
+                for name, state, description in rows:
+                    suffix = f" - {description}" if description else ""
+                    line(f"  {name}: {state}{suffix}")
             for error in token.collection_errors:
                 line(f"  [Token] {error}")
 

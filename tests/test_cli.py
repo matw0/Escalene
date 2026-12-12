@@ -566,8 +566,12 @@ def test_token_summary_reports_integrity_and_elevation_type_independently(
         assert f"Collection errors: {int(failed_query is not None)}" in lines
 
 
-def test_verbose_token_reports_current_privilege_states(
-    collectors, token_api, monkeypatch, capsys
+@pytest.mark.parametrize(
+    "args",
+    [("-V",), ("--format", "json"), ("--format", "json", "-V")],
+)
+def test_token_reports_privilege_states_and_descriptions(
+    token_api, monkeypatch, capsys, args
 ):
     security, flags, token_info = token_api
     token_info[security.TokenPrivileges] = (
@@ -575,64 +579,80 @@ def test_verbose_token_reports_current_privilege_states(
         (40, flags.SE_PRIVILEGE_ENABLED),
         (20, flags.SE_PRIVILEGE_ENABLED_BY_DEFAULT),
         (30, flags.SE_PRIVILEGE_ENABLED | flags.SE_PRIVILEGE_ENABLED_BY_DEFAULT),
+        (50, 0),
     )
     security.LookupPrivilegeName.side_effect = (
         "SeShutdownPrivilege",
         FakeWindowsError(1313, "No such privilege"),
         "SeBackupPrivilege",
         "SeChangeNotifyPrivilege",
+        "SeExampleFuturePrivilege",
     )
-    collector = collectors["collect_token_context"]
-    real_collector = collector.side_effect
-    results = []
-
-    def capture_token(**options):
-        result = real_collector(**options)
-        results.append(result)
-        return result
-
-    collector.side_effect = capture_token
-    run_cli(monkeypatch, "--target", "token", "-V")
-
+    run_cli(monkeypatch, "--target", "token", *args)
     output = capsys.readouterr().out
-    assert output.split("Privileges:\n", 1)[1].splitlines() == [
-        "  LUID 40: Enabled",
-        "  SeBackupPrivilege: Disabled",
-        "  SeChangeNotifyPrivilege: Enabled",
-        "  SeShutdownPrivilege: Enabled",
-        "  [Token] LookupPrivilegeName (LUID 40): 1313: No such privilege",
-    ]
-    assert "Collection errors: 1" in output.splitlines()
-    assert [(entry.luid, entry.attributes) for entry in results[0].privileges] == [
-        (10, 2), (40, 2), (20, 1), (30, 3)
-    ]
+    error = "LookupPrivilegeName (LUID 40): 1313: No such privilege"
+    if args == ("-V",):
+        assert output.split("Privileges:\n", 1)[1].splitlines() == [
+            "  LUID 40: Enabled",
+            "  SeBackupPrivilege: Disabled - Read files and directories for backup.",
+            "  SeChangeNotifyPrivilege: Enabled - Receive file change notifications and bypass directory traversal checks.",
+            "  SeExampleFuturePrivilege: Disabled",
+            "  SeShutdownPrivilege: Enabled - Shut down the local computer.",
+            f"  [Token] {error}",
+        ]
+        assert "Collection errors: 1" in output.splitlines()
+    else:
+        token, = json.loads(output)["inventories"]["token"]["records"]
+        assert token["collection_errors"] == [error]
+        assert [
+            (row["luid"], row["attributes"], row["name"], row["is_enabled"], row["description"])
+            for row in token["privileges"]
+        ] == [
+            (10, 2, "SeShutdownPrivilege", True, "Shut down the local computer."),
+            (40, 2, None, True, None),
+            (20, 1, "SeBackupPrivilege", False, "Read files and directories for backup."),
+            (
+                30, 3, "SeChangeNotifyPrivilege", True,
+                "Receive file change notifications and bypass directory traversal checks.",
+            ),
+            (50, 0, "SeExampleFuturePrivilege", False, None),
+        ]
     assert [call.args for call in security.LookupPrivilegeName.call_args_list] == [
-        (None, 10), (None, 40), (None, 20), (None, 30)
+        (None, 10), (None, 40), (None, 20), (None, 30), (None, 50)
     ]
 
 
+@pytest.mark.parametrize("args", [("-V",), ("--format", "json")])
 @pytest.mark.parametrize("query_fails", [False, True])
-def test_verbose_token_distinguishes_empty_and_unavailable_privileges(
-    token_api, monkeypatch, capsys, query_fails
+def test_token_distinguishes_empty_and_unavailable_privileges(
+    token_api, monkeypatch, capsys, query_fails, args
 ):
     security, _, token_info = token_api
     if query_fails:
         token_info[security.TokenPrivileges] = FakeWindowsError(5, "Access is denied")
-    run_cli(monkeypatch, "--target", "token", "-V")
+    run_cli(monkeypatch, "--target", "token", *args)
+    output = capsys.readouterr().out
 
-    lines = capsys.readouterr().out.splitlines()
-    assert "Account: EXAMPLE\\ExampleUser" in lines
-    assert "User SID: S-1-5-21-1-2-3-1001" in lines
-    assert "Elevated: True" in lines
-    assert "Integrity: Medium" in lines
-    assert "Administrators group enabled in effective token: Yes" in lines
-    assert f"Collection errors: {int(query_fails)}" in lines
-    if query_fails:
-        assert "  Privilege inventory unavailable" in lines
-        assert lines.count("  [Token] TokenPrivileges: 5: Access is denied") == 1
+    error = "TokenPrivileges: 5: Access is denied"
+    if args == ("-V",):
+        lines = output.splitlines()
+        assert "Account: EXAMPLE\\ExampleUser" in lines
+        assert "User SID: S-1-5-21-1-2-3-1001" in lines
+        assert "Elevated: True" in lines
+        assert "Integrity: Medium" in lines
+        assert "Administrators group enabled in effective token: Yes" in lines
+        assert f"Collection errors: {int(query_fails)}" in lines
+        if query_fails:
+            assert "  Privilege inventory unavailable" in lines
+            assert lines.count(f"  [Token] {error}") == 1
+        else:
+            assert "  No privileges present" in lines
+            assert not any(line.startswith("  [Token] ") for line in lines)
     else:
-        assert "  No privileges present" in lines
-        assert not any(line.startswith("  [Token] ") for line in lines)
+        token, = json.loads(output)["inventories"]["token"]["records"]
+        assert token["privileges"] == (None if query_fails else [])
+        assert token["collection_errors"] == ([error] if query_fails else [])
+        assert token["groups"] == []
     security.LookupPrivilegeName.assert_not_called()
 
 
@@ -649,7 +669,7 @@ def test_token_collector_skips_detail_queries_by_default(collectors, token_api):
 
 @pytest.mark.parametrize("target", ["all", "services", "token"])
 @pytest.mark.parametrize("verbose", [False, True])
-def test_json_requests_group_details_only_for_token_target(
+def test_json_requests_group_and_privilege_details_only_for_token_target(
     collectors, token_api, monkeypatch, capsys, target, verbose
 ):
     security, _, _ = token_api
@@ -658,12 +678,13 @@ def test_json_requests_group_details_only_for_token_target(
 
     token, = json.loads(capsys.readouterr().out)["inventories"]["token"]["records"]
     assert token["groups"] == ([] if target == "token" else None)
+    assert token["privileges"] == ([] if target == "token" else None)
     queries = [call.args[1] for call in security.GetTokenInformation.call_args_list]
     assert queries.count(security.TokenGroups) == int(target == "token")
-    assert queries.count(security.TokenPrivileges) == int(target == "token" and verbose)
+    assert queries.count(security.TokenPrivileges) == int(target == "token")
     if target == "token":
         collectors["collect_token_context"].assert_called_once_with(
-            include_privileges=verbose, include_groups=True
+            include_privileges=True, include_groups=True
         )
     else:
         collectors["collect_token_context"].assert_called_once_with()

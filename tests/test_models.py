@@ -1,4 +1,8 @@
-from escalene.models import ServiceRecord, Finding, Token
+import pytest
+
+from escalene.models import Finding, ServiceRecord, Token, TokenPrivilege
+from escalene.privilege_metadata import PRIVILEGE_DESCRIPTIONS
+
 
 def test_service_record_uses_expected_defaults():
     service = ServiceRecord(
@@ -50,3 +54,17 @@ def test_token_context_uses_expected_defaults():
     assert token.integrity_level is None
     assert token.is_local_admin is None
     assert token.collection_errors == ()
+
+
+def test_token_privilege_description_defaults_to_none():
+    privilege = TokenPrivilege(10, 2, "SeShutdownPrivilege", True)
+
+    assert privilege.description is None
+
+
+def test_privilege_descriptions_are_read_only():
+    name = "SeShutdownPrivilege"
+    assert name in PRIVILEGE_DESCRIPTIONS
+
+    with pytest.raises(TypeError):
+        PRIVILEGE_DESCRIPTIONS[name] = "Replacement"
