@@ -4,11 +4,13 @@ from unicodedata import category, east_asian_width
 
 from escalene.models import (
     InstallerPolicy,
+    LocalUser,
     LsaProtectionObservation,
     MetadataInventory,
     ScheduledTask,
     StartupEntry,
     SystemInfo,
+    UserSession,
 )
 
 
@@ -58,6 +60,24 @@ def print_startup_entries(entries: tuple[StartupEntry, ...], verbose: bool, stre
             print(f"    View    : {entry.view}", file=stream)
             print(f"    Type    : {entry.value_type or 'Unavailable'}", file=stream)
         print(f"    Command : {entry.command}", file=stream)
+
+
+def print_local_users(users: tuple[LocalUser, ...], verbose: bool, stream: TextIO) -> None:
+    for user in sorted(users, key=lambda user: (user.username.casefold(), user.username)):
+        state = "Enabled" if user.enabled else "Disabled"
+        print(f"  {user.username}: {state}", file=stream)
+        if verbose:
+            print(f"    SID: {user.sid or 'Unavailable'}", file=stream)
+
+
+def print_user_sessions(sessions: tuple[UserSession, ...], verbose: bool, stream: TextIO) -> None:
+    for session in sorted(sessions, key=lambda session: session.session_id):
+        name = session.username or "User unavailable"
+        if session.domain:
+            name = f"{session.domain}\\{name}"
+        print(f"  Session {session.session_id}: {name} ({session.state})", file=stream)
+        if verbose:
+            print(f"    Connection: {session.connection or 'Unavailable'}", file=stream)
 
 
 def _print_installer_policy(policy: InstallerPolicy | None, verbose: bool, stream: TextIO) -> None:

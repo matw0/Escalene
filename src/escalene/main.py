@@ -5,8 +5,12 @@ from escalene.collectors.windows_processes import collect_processes
 from escalene.collectors.windows_tasks import collect_tasks
 from escalene.collectors.windows_startup import collect_startup
 from escalene.collectors.windows_system import collect_system
+from escalene.collectors.windows_users import collect_local_users, collect_user_sessions
 from escalene.models import EnumerationError, MetadataInventory, Process, ScanResult, StartupEntry, TokenGroup
-from escalene.metadata_text import print_startup_entries, print_system_info, print_task_groups
+from escalene.metadata_text import (
+    print_local_users, print_startup_entries, print_system_info, print_task_groups,
+    print_user_sessions,
+)
 import sys
 import threading
 from contextlib import contextmanager
@@ -117,6 +121,8 @@ def collect_scan(args: argparse.Namespace) -> ScanResult:
     tasks = None
     startup = None
     system = None
+    users = None
+    sessions = None
     process_enumeration_error = None
     service_enumeration_error = None
 
@@ -132,6 +138,8 @@ def collect_scan(args: argparse.Namespace) -> ScanResult:
         message = "Collecting startup registry entries"
     elif args.target == "system":
         message = "Collecting Windows system information"
+    elif args.target == "users":
+        message = "Collecting local accounts and user sessions"
     else:
         message = "Collecting all local inventories"
 
@@ -159,13 +167,16 @@ def collect_scan(args: argparse.Namespace) -> ScanResult:
             startup = collect_startup()
         if args.target in ("all", "system"):
             system = collect_system()
+        if args.target in ("all", "users"):
+            users = collect_local_users()
+            sessions = collect_user_sessions()
 
     findings = analyze_services(services, token) if run_services and service_enumeration_error is None else ()
     return ScanResult(
         token=token, services=services, findings=findings, processes=processes,
         process_enumeration_error=process_enumeration_error,
         service_enumeration_error=service_enumeration_error,
-        tasks=tasks, startup=startup, system=system,
+        tasks=tasks, startup=startup, system=system, users=users, sessions=sessions,
     )
 
 
@@ -195,6 +206,14 @@ def render_text(scan: ScanResult, args: argparse.Namespace, stream: TextIO) -> N
             print_startup_entries(scan.startup.records, args.verbose, stream)
     if scan.system is not None:
         print_system_info(scan.system, args.verbose, stream)
+    if scan.users is not None:
+        metadata_heading("Local users", scan.users)
+        if args.verbose or args.target == "users":
+            print_local_users(scan.users.records, args.verbose, stream)
+    if scan.sessions is not None:
+        metadata_heading("User sessions", scan.sessions)
+        if args.verbose or args.target == "users":
+            print_user_sessions(scan.sessions.records, args.verbose, stream)
     process_summary = f"Processes collected: {len(processes)}"
     if process_enumeration_error is not None:
         process_summary = f"Process inventory unavailable: {process_enumeration_error}"
@@ -268,7 +287,8 @@ def render_text(scan: ScanResult, args: argparse.Namespace, stream: TextIO) -> N
     record_error_count = token_error_count + service_error_count + process_error_count
     enumeration_errors = (scan.process_enumeration_error, scan.service_enumeration_error)
     collection_error_count = record_error_count + sum(error is not None for error in enumeration_errors)
-    collection_error_count += sum(len(result.errors) for result in (scan.tasks, scan.startup, scan.system)
+    collection_error_count += sum(len(result.errors) for result in (
+                                      scan.tasks, scan.startup, scan.system, scan.users, scan.sessions)
                                   if result is not None)
 
     line("\nScan summary")
@@ -337,6 +357,8 @@ def render_json(scan: ScanResult, target: str, stream: TextIO) -> None:
             "tasks": metadata_inventory(scan.tasks),
             "startup": metadata_inventory(scan.startup, startup_json_record),
             "system": metadata_inventory(scan.system),
+            "users": metadata_inventory(scan.users),
+            "sessions": metadata_inventory(scan.sessions),
         },
         "findings": [asdict(finding) for finding in scan.findings],
     }
@@ -404,7 +426,7 @@ def cli() -> None:
     parser.add_argument(
         "-T",
         "--target",
-        choices=("all", "services", "token", "processes", "tasks", "startup", "system"),
+        choices=("all", "services", "token", "processes", "tasks", "startup", "system", "users"),
         default="all",
         help="Choose which local checks to run - (default:all)",
     )
