@@ -18,11 +18,11 @@ python -m escalene.main --target all -V
 
 ## Reports
 
-Escalene inventories system information, the current token, services, running processes, scheduled tasks, and startup registry entries
+Escalene inventories system information, the current token, services, running processes, scheduled tasks, startup registry entries, local users, and user sessions
 using read-only queries. Its service permission check asks Windows whether
 the current token can obtain `SERVICE_CHANGE_CONFIG` access and closes the
 handle without changing the service configuration.
-Use `--target system`, `token`, `services`, `processes`, `tasks`, or `startup` to select an inventory.
+Use `--target system`, `token`, `services`, `processes`, `tasks`, `startup`, or `users` to select an inventory.
 Text is the default format. To pipe JSON into PowerShell or save a UTF-8 report:
 
 ```powershell
@@ -31,6 +31,7 @@ escalene --target all --format json --output report.json
 escalene --target processes -V --output processes.txt
 escalene --target tasks
 escalene --target startup --format json
+escalene --target users -V
 ```
 
 Schema version 1 contains `schema_version`, `target`, `inventories`, and
@@ -63,6 +64,29 @@ privileges and `null` if collection is unavailable or was skipped.
 Progress messages go to stderr. With `--output`, the report goes to the
 specified file, replacing it after rendering succeeds. A file-write error
 produces a diagnostic on stderr and a nonzero exit code.
+
+## Local users and sessions
+
+`--target users` inventories local Windows user accounts and interactive sessions.
+`--target all` also includes both inventories. The account collector uses
+`NetUserEnum` and machine-qualified SID lookups. It reports account names and
+enabled/disabled flags. The verbose report adds SIDs when available. Domain
+controllers and unknown product types are excluded from account enumeration
+because their account database may contain domain users.
+
+The session collector uses Windows Terminal Services queries on the local host.
+It reports session IDs, user names, domains and session states such as active or
+disconnected. `-V` also reports the Windows-reported connection protocol, such as
+console or RDP. An active state describes a Windows session and does not establish
+whether a person is present. A session whose user-name query succeeds with an
+empty string is excluded. Failed queries preserve the session with unavailable
+fields where possible. Windows session-query permissions can limit visibility.
+
+Schema v1 adds separate `inventories.users` and `inventories.sessions` envelopes.
+An empty successful inventory is `collected`, and failure of either collector
+does not discard results from the other. Missing SIDs or session fields are
+represented by `null` and collection errors are reported. The collectors use
+read-only local Win32 queries with pywin32, including its native buffer cleanup.
 
 ## Windows system information
 

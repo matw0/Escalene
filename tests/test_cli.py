@@ -39,6 +39,12 @@ def collectors(monkeypatch):
                 models.SystemInfo("Professional", "24H2", 26100, 0, "x64", INSTALLER_POLICY, LSA_PROTECTION),
             )),
         ),
+        "collect_local_users": (
+            "windows_users", models.MetadataInventory((models.LocalUser("LocalUser", "S-1-5-21-123", True),))
+        ),
+        "collect_user_sessions": (
+            "windows_users", models.MetadataInventory((models.UserSession(3, "User", "DOMAIN", "active", "rdp"),))
+        ),
         "collect_token_context": (
             "windows_token",
             models.Token(account_name="ExampleUser", collection_errors=("Token error",)),
@@ -87,8 +93,9 @@ def collectors(monkeypatch):
         ),
     }
     mocks = {}
+    modules = {}
     for name, (module_name, result) in results.items():
-        module = ModuleType(f"escalene.collectors.{module_name}")
+        module = modules.setdefault(module_name, ModuleType(f"escalene.collectors.{module_name}"))
         collector = Mock(return_value=result)
         setattr(module, name, collector)
         monkeypatch.setitem(sys.modules, module.__name__, module)
@@ -819,15 +826,17 @@ def test_token_reports_empty_or_unavailable_group_inventory(
     security.LookupAccountSid.assert_called_once()
 
 
-@pytest.mark.parametrize("target", ["all", "services", "token", "processes", "tasks", "startup", "system"])
+@pytest.mark.parametrize("target", ["all", "services", "token", "processes", "tasks", "startup", "system", "users"])
 def test_json_report_contains_requested_inventories(collectors, monkeypatch, capsys, target):
     run_cli(monkeypatch, "--target", target, "--format", "json")
     report = json.loads(capsys.readouterr().out)
     assert report["target"] == target
     assert report["schema_version"] == 1
     inventories = report["inventories"]
-    for name in ("token", "services", "processes", "tasks", "startup", "system"):
+    for name in ("token", "services", "processes", "tasks", "startup", "system", "users", "sessions"):
         requested = target in ("all", name) or (target == "services" and name == "token")
+        if name == "sessions":
+            requested = target in ("all", "users")
         assert inventories[name]["status"] == ("collected" if requested else "not_requested")
         assert bool(inventories[name]["records"]) == requested
         assert inventories[name]["error"] is None
@@ -866,6 +875,97 @@ def test_json_report_contains_requested_inventories(collectors, monkeypatch, cap
         assert report["findings"] == []
         for name, collector in collectors.items():
             assert collector.call_count == int(name == f"collect_{target}")
+    if target in ("all", "users"):
+        assert inventories["users"]["records"] == [
+            {"username": "LocalUser", "sid": "S-1-5-21-123", "enabled": True},
+        ]
+        assert inventories["sessions"]["records"] == [
+            {"session_id": 3, "username": "User", "domain": "DOMAIN", "state": "active", "connection": "rdp"},
+        ]
+    if target == "users":
+        assert not report["findings"]
+        for name, collector in collectors.items():
+            assert collector.call_count == int(name in ("collect_local_users", "collect_user_sessions"))
+
+
+@pytest.mark.parametrize("target", ["all", "users"])
+@pytest.mark.parametrize("verbose", [False, True])
+def test_user_inventory_text(collectors, monkeypatch, capsys, target, verbose):
+    run_cli(monkeypatch, "--target", target, *(("-V",) if verbose else ()))
+    output = capsys.readouterr().out
+    assert "Local users (collected): 1" in output
+    assert "User sessions (collected): 1" in output
+    assert ("LocalUser: Enabled" in output) == (target == "users" or verbose)
+    assert (r"Session 3: DOMAIN\User (active)" in output) == (target == "users" or verbose)
+    assert ("SID: S-1-5-21-123" in output) == verbose
+    assert ("Connection: rdp" in output) == verbose
+
+
+@pytest.mark.parametrize("target", ["all", "users"])
+@pytest.mark.parametrize("failed", ["users", "sessions"])
+def test_user_inventory_independent_states(collectors, monkeypatch, capsys, target, failed):
+    collector_names = {"users": "collect_local_users", "sessions": "collect_user_sessions"}
+    headings = {"users": "Local users", "sessions": "User sessions"}
+    error = f"{failed} enumeration denied"
+    for inventory_name, collector_name in collector_names.items():
+        collectors[collector_name].return_value = models.MetadataInventory(
+            errors=(error,) if inventory_name == failed else (),
+        )
+    run_cli(monkeypatch, "--target", target, "--format", "json")
+    inventories = json.loads(capsys.readouterr().out)["inventories"]
+    for inventory_name in collector_names:
+        assert inventories[inventory_name] == {
+            "status": "unavailable" if inventory_name == failed else "collected",
+            "records": [], "error": error if inventory_name == failed else None,
+        }
+    run_cli(monkeypatch, "--target", target)
+    output = capsys.readouterr().out
+    for inventory_name, heading in headings.items():
+        status = "unavailable" if inventory_name == failed else "collected"
+        assert f"{heading} ({status}): 0" in output
+    assert error in output
+
+
+def test_user_partial_observations(collectors, monkeypatch, capsys):
+    collectors["collect_local_users"].return_value = models.MetadataInventory(
+        (models.LocalUser("DisabledUser", None, False),), ("SID denied",), True,
+    )
+    collectors["collect_user_sessions"].return_value = models.MetadataInventory(
+        (models.UserSession(7, None, "DOMAIN", "disconnected", None),), ("user name denied",), True,
+    )
+    run_cli(monkeypatch, "--target", "users", "-V", "--format", "json")
+    inventories = json.loads(capsys.readouterr().out)["inventories"]
+    assert inventories["users"] == {"status": "partial", "records": [
+        {"username": "DisabledUser", "sid": None, "enabled": False},
+    ], "error": "SID denied"}
+    assert inventories["sessions"] == {"status": "partial", "records": [
+        {"session_id": 7, "username": None, "domain": "DOMAIN", "state": "disconnected", "connection": None},
+    ], "error": "user name denied"}
+    run_cli(monkeypatch, "--target", "users", "-V")
+    output = capsys.readouterr().out
+    assert "DisabledUser: Disabled" in output
+    assert "SID: Unavailable" in output
+    assert r"Session 7: DOMAIN\User unavailable (disconnected)" in output
+    assert "Connection: Unavailable" in output
+
+
+@pytest.mark.parametrize("report_format", ["text", "json"])
+def test_users_report_file_matches_stdout(collectors, monkeypatch, capsys, tmp_path, report_format):
+    collectors["collect_local_users"].return_value = models.MetadataInventory(
+        (models.LocalUser("Zoë 東京", "S-1-5-21-123", True),),
+    )
+    args = ("--target", "users", "-V", "--format", report_format)
+    run_cli(monkeypatch, *args)
+    expected = capsys.readouterr().out
+    path = tmp_path / "users report"
+    run_cli(monkeypatch, *args, "--output", str(path))
+    assert capsys.readouterr().out == ""
+    assert path.read_text(encoding="utf-8") == expected
+    if report_format == "json":
+        records = json.loads(expected)["inventories"]["users"]["records"]
+        assert records[0]["username"] == "Zoë 東京"
+    else:
+        assert "Zoë 東京" in expected
 
 
 @pytest.mark.parametrize("verbose", [False, True])

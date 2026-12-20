@@ -86,6 +86,22 @@ class StartupEntry:
 
 
 @dataclass(frozen=True)
+class LocalUser:
+    username: str
+    sid: str | None
+    enabled: bool
+
+
+@dataclass(frozen=True)
+class UserSession:
+    session_id: int
+    username: str | None
+    domain: str | None
+    state: str
+    connection: str | None
+
+
+@dataclass(frozen=True)
 class InstallerPolicyObservation:
     state: Literal["enabled", "disabled", "absent", "unexpected", "unavailable"]
     source: str
@@ -157,4 +173,6 @@ class ScanResult:
     tasks: MetadataInventory[ScheduledTask] | None = None
     startup: MetadataInventory[StartupEntry] | None = None
     system: MetadataInventory[SystemInfo] | None = None
+    users: MetadataInventory[LocalUser] | None = None
+    sessions: MetadataInventory[UserSession] | None = None
 
